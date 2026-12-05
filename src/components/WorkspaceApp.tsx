@@ -17,16 +17,6 @@ const ITEM_STATUSES = [
   "Готово",
 ] as const;
 
-const CASE_STATUSES = [
-  "Новый",
-  "В работе",
-  "Ожидание ответа",
-  "Предложения получены",
-  "Согласование",
-  "Завершён",
-  "Отменён",
-] as const;
-
 interface DraftItem {
   name: string;
   description: string;
@@ -56,7 +46,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const [allItems, setAllItems] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
-  const [caseFiles, setCaseFiles] = useState<any[]>([]);
 
   // Данные ИИ-чатов и умных флажков
   const [threads, setThreads] = useState<any[]>([]);
@@ -82,7 +71,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [itemStatusFilter, setItemStatusFilter] = useState<string>("ALL");
+  const [itemStatusFilter] = useState<string>("ALL");
 
   const [showCreateCase, setShowCreateCase] = useState(false);
   const [creatingCase, setCreatingCase] = useState(false);
@@ -121,11 +110,11 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     quotes_notes: "",
     chat_notes: "",
   });
-  const [savingItem, setSavingItem] = useState(false);
   const [itemSavedToast, setItemSavedToast] = useState("");
 
   const [supplierModalOpen, setSupplierModalOpen] = useState(false);
   const [editingSupplierId, setEditingSupplierId] = useState<string | null>(null);
+  const [deletingSupplierId, setDeletingSupplierId] = useState<string | null>(null);
   const [supplierForm, setSupplierForm] = useState({
     company_name: "",
     country: "Китай",
@@ -154,7 +143,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       itemsRes,
       suppsRes,
       tasksRes,
-      filesRes,
       threadsRes,
       msgsRes,
       flagsRes,
@@ -171,7 +159,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         .from("tasks")
         .select("*, cases(case_code, title)")
         .order("created_at", { ascending: false }),
-      supabase.from("files").select("*").order("created_at", { ascending: false }),
       supabase
         .from("supplier_threads")
         .select("*, suppliers(*)")
@@ -191,7 +178,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     setAllItems(itemsRes.data || []);
     setSuppliers(suppsRes.data || []);
     setTasks(tasksRes.data || []);
-    setCaseFiles(filesRes.data || []);
     setThreads(threadsRes.data || []);
     setThreadMessages(msgsRes.data || []);
     setProductFlags(flagsRes.data || []);
@@ -218,19 +204,18 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     return null;
   }, [activeThreadMessages]);
 
-  // Вставка переписки из буфера обмена в 1 клик и запуск ИИ
   async function handleOneClickPasteAndAnalyze() {
     try {
       const clipText = await navigator.clipboard.readText();
       if (!clipText || !clipText.trim()) {
-        alert("Буфер обмена пуст. Сначала скопируйте переписку в Alibaba (Ctrl+C).");
+        alert("Буфер обмена пуст. Сначала скопируйте переписку в Alibaba.");
         return;
       }
       setPasteChatText(clipText);
       await runAiChatAnalysis(clipText, pasteUserHint);
     } catch {
       alert(
-        "Браузер не дал доступ к буферу автоматически — вставьте текст в поле ниже (Ctrl+V) и нажмите «Разобрать с ИИ»."
+        "Браузер не дал доступ к буферу автоматически — вставьте текст в поле ниже и нажмите «Разобрать с ИИ»."
       );
     }
   }
@@ -259,11 +244,13 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     const suppliersContext = suppliers.map((s) => ({
       id: s.id,
       name: s.company_name || s.name,
+      contact_person: s.contact_person,
       is_verified: s.is_verified,
       searched_items: s.searched_items,
       excluded_items: s.excluded_items || [],
     }));
 
+    // Передаём открытый тред только если он уже выбран и мы дополняем переписку
     const existingThreadContext = activeThread
       ? {
           thread_id: activeThread.id,
@@ -309,14 +296,21 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         .filter((it: any) => it.flag_status === "green")
         .map((it: any) => it.product_name);
 
-      // 1. Находим или создаём поставщика
-      let supplierId = parsed.matched_supplier_id || activeThread?.supplier_id || null;
-      const cleanSupplierName = (parsed.supplier_name || "Новый поставщик Alibaba").trim();
+      // Важно: не подставляем чужой activeThread?.supplier_id, если ИИ не нашёл совпадение
+      let supplierId = parsed.matched_supplier_id || null;
+      const cleanSupplierName = (
+        parsed.supplier_name ||
+        parsed.contact_person ||
+        `Поставщик ${new Date().toLocaleTimeString("ru-RU", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}`
+      ).trim();
 
-      if (!supplierId) {
+      if (!supplierId && cleanSupplierName) {
         const existingByName = suppliers.find(
           (s) =>
-            (s.company_name || s.name || "").toLowerCase() ===
+            (s.company_name || s.name || "").trim().toLowerCase() ===
             cleanSupplierName.toLowerCase()
         );
         if (existingByName) supplierId = existingByName.id;
@@ -332,7 +326,9 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
             searched_items: greenNames.join(", ") || null,
             excluded_items: rejectedNames,
             is_verified: hasGreen,
-            verification_status: hasGreen ? "Подтверждён (есть товар)" : "Черновик (ждём ответ)",
+            verification_status: hasGreen
+              ? "Подтверждён (есть товар)"
+              : "Черновик (ждём ответ)",
           })
           .select()
           .single();
@@ -357,6 +353,8 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         await supabase
           .from("suppliers")
           .update({
+            name: cleanSupplierName,
+            company_name: cleanSupplierName,
             contact_person: parsed.contact_person || currentSup?.contact_person || null,
             searched_items: mergedGreen.join(", ") || currentSup?.searched_items || null,
             excluded_items: mergedExcluded,
@@ -369,11 +367,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
           .eq("id", supplierId);
       }
 
-      // 2. Находим или создаём тред чата
-      let threadId =
-        activeThread && activeThread.supplier_id === supplierId
-          ? activeThread.id
-          : threads.find((t) => t.supplier_id === supplierId)?.id || null;
+      let threadId = threads.find((t) => t.supplier_id === supplierId)?.id || null;
 
       if (!threadId) {
         const { data: createdThread } = await supabase
@@ -392,6 +386,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         await supabase
           .from("supplier_threads")
           .update({
+            title: cleanSupplierName,
             supplier_language: parsed.supplier_language || "en",
             last_summary: parsed.incoming_summary_ru || "",
             updated_at: new Date().toISOString(),
@@ -399,7 +394,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
           .eq("id", threadId);
       }
 
-      // 3. Сохраняем сообщение и черновик ответа ИИ
       if (threadId) {
         await supabase.from("thread_messages").insert({
           thread_id: threadId,
@@ -413,7 +407,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         setSelectedThreadId(threadId);
       }
 
-      // 4. Обновляем флажки товаров (red / green / rejected)
       for (const it of itemsList) {
         const pName = (it.product_name || "").trim();
         if (!pName) continue;
@@ -468,7 +461,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     }
   }
 
-  // Пересборка черновика ответа по команде менеджера ("сбей цену", "без доставки" и т.д.)
   async function handleRefineDraftReply() {
     if (!activeThread || !latestMessageWithDraft || !refineInstruction.trim()) return;
     setRefiningReply(true);
@@ -513,7 +505,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     }
   }
 
-  // Подтверждение ответа: сохраняем в историю как отправленное и копируем в буфер
   async function handleConfirmAndCopyReply(msg: any) {
     if (!msg?.suggested_reply || !activeThread) return;
     try {
@@ -533,12 +524,11 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       is_reply_confirmed: true,
     });
 
-    setCopiedToast("Ответ подтверждён, сохранён в историю и скопирован в буфер (Ctrl+V в Alibaba)!");
+    setCopiedToast("Ответ подтверждён, сохранён в историю и скопирован в буфер!");
     setTimeout(() => setCopiedToast(""), 4500);
     await loadData();
   }
 
-  // Сравнение цен по конкретному товару среди всех поставщиков
   async function handleComparePrices() {
     if (!compareQuery.trim()) return;
     setComparingPrices(true);
@@ -567,6 +557,31 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       setCompareResult(data.result);
     } finally {
       setComparingPrices(false);
+    }
+  }
+
+  // Удаление поставщика (вместе с его тредами и флажками по каскаду)
+  async function handleDeleteSupplier(supplier: any) {
+    const label = supplier.company_name || supplier.name || "этого поставщика";
+    if (!window.confirm(`Удалить поставщика «${label}» и его переписки?`)) return;
+
+    setDeletingSupplierId(supplier.id);
+    try {
+      const { error } = await supabase.from("suppliers").delete().eq("id", supplier.id);
+      if (error) {
+        alert("Ошибка удаления поставщика: " + error.message);
+        return;
+      }
+      if (activeThread?.supplier_id === supplier.id) {
+        setSelectedThreadId(null);
+      }
+      if (editingSupplierId === supplier.id) {
+        setEditingSupplierId(null);
+        setSupplierModalOpen(false);
+      }
+      await loadData();
+    } finally {
+      setDeletingSupplierId(null);
     }
   }
 
@@ -734,25 +749,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     await loadData();
   }
 
-  async function handleAttachCaseFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file || !activeCase) return;
-    const path = `case-docs/${activeCase.id}/${Date.now()}-${file.name}`;
-    const { error } = await supabase.storage.from("supplyflow-files").upload(path, file);
-    if (error) return alert("Ошибка прикрепления файла: " + error.message);
-
-    await supabase.from("files").insert({
-      storage_path: path,
-      original_filename: file.name,
-      mime_type: file.type,
-      file_size: file.size,
-      category: "Таблица / файл",
-      case_id: activeCase.id,
-      uploaded_by: initialUser.id,
-    });
-    await loadData();
-  }
-
   async function handleAddItemToExistingCase(e: React.FormEvent) {
     e.preventDefault();
     if (!activeCase || !newItemForm.name.trim()) return;
@@ -784,7 +780,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   async function handleSaveItemDetails(e: React.FormEvent) {
     e.preventDefault();
     if (!activeItem) return;
-    setSavingItem(true);
     const { error } = await supabase
       .from("case_items")
       .update({
@@ -802,7 +797,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       })
       .eq("id", activeItem.id);
 
-    setSavingItem(false);
     if (error) return alert("Ошибка сохранения товара: " + error.message);
     setItemSavedToast("Сохранено!");
     await loadData();
@@ -914,11 +908,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     });
   }, [activeCaseItems, itemStatusFilter, searchQuery]);
 
-  const currentCaseFiles = useMemo(
-    () => caseFiles.filter((f) => f.case_id === selectedCaseId),
-    [caseFiles, selectedCaseId]
-  );
-
   return (
     <div className="min-h-screen flex flex-col md:flex-row pb-20 md:pb-0">
       <aside className="hidden md:flex md:w-64 md:flex-col bg-slate-900 text-white p-4 justify-between no-print shrink-0">
@@ -948,7 +937,11 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               { id: "ai_chats", label: "ИИ-Ассистент и Чаты", count: threads.length },
               { id: "cases", label: "Кейсы и товары", count: cases.length },
               { id: "suppliers", label: "База поставщиков", count: suppliers.length },
-              { id: "tasks", label: "Задачи и пометки", count: tasks.filter((t) => t.status !== "Готово").length },
+              {
+                id: "tasks",
+                label: "Задачи и пометки",
+                count: tasks.filter((t) => t.status !== "Готово").length,
+              },
             ].map((nav) => (
               <button
                 key={nav.id}
@@ -984,6 +977,12 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         <span className="font-bold text-base">SupplyFlow AI</span>
         <div className="flex items-center gap-2">
           <button
+            onClick={() => loadData()}
+            className="px-2.5 py-1.5 bg-slate-800 text-slate-200 text-xs font-bold rounded-lg"
+          >
+            ↻
+          </button>
+          <button
             onClick={() => {
               setDraftItems([emptyDraftItem()]);
               setShowCreateCase(true);
@@ -999,7 +998,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       </header>
 
       <main className="flex-1 p-3 sm:p-5 md:p-6 max-w-6xl w-full mx-auto space-y-4">
-        {/* РАЗДЕЛ 1: ИИ-АССИСТЕНТ, ЧАТЫ ALIBABA, УМНЫЕ ФЛАЖКИ И СРАВНЕНИЕ ЦЕН */}
         {section === "ai_chats" && (
           <div className="space-y-4">
             <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-3">
@@ -1009,16 +1007,24 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                     ИИ-Ассистент по чатам Alibaba
                   </h1>
                   <p className="text-xs text-slate-500">
-                    Скопируйте переписку из Alibaba и нажмите кнопку — ИИ сам определит поставщика, поставит красные/зелёные флажки товарам, привяжет к кейсу и подготовит ответ
+                    Для нового поставщика нажмите «+ Новый диалог», чтобы чат не склеился с прошлым
                   </p>
                 </div>
-                <button
-                  onClick={handleOneClickPasteAndAnalyze}
-                  disabled={aiProcessing}
-                  className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow transition"
-                >
-                  {aiProcessing ? "ИИ анализирует чат..." : "⚡ Вставить чат из буфера (1 клик)"}
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => loadData()}
+                    className="px-3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl"
+                  >
+                    ↻ Обновить чаты
+                  </button>
+                  <button
+                    onClick={handleOneClickPasteAndAnalyze}
+                    disabled={aiProcessing}
+                    className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow transition"
+                  >
+                    {aiProcessing ? "ИИ анализирует чат..." : "⚡ Вставить чат из буфера (1 клик)"}
+                  </button>
+                </div>
               </div>
 
               {aiWarningBanner && (
@@ -1032,7 +1038,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                   rows={3}
                   value={pasteChatText}
                   onChange={(e) => setPasteChatText(e.target.value)}
-                  placeholder="Или вставьте сюда текст переписки из Alibaba вручную (Ctrl+V)..."
+                  placeholder="Вставьте сюда текст переписки из Alibaba..."
                   className="md:col-span-2 p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-900"
                 />
                 <div className="flex flex-col justify-between gap-2">
@@ -1053,7 +1059,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               </div>
             </div>
 
-            {/* Сравнение цен по товару по кнопке */}
+            {/* Сравнение цен по товару */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <span className="text-xs font-bold uppercase text-blue-950 shrink-0">
@@ -1062,7 +1068,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                 <input
                   value={compareQuery}
                   onChange={(e) => setCompareQuery(e.target.value)}
-                  placeholder="Введите товар (напр. NVIDIA H100 или алюминиевый профиль)..."
+                  placeholder="Введите товар (напр. H200 SERVER или NVIDIA H100)..."
                   className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm"
                 />
                 <button
@@ -1115,15 +1121,26 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               )}
             </div>
 
-            {/* Список диалогов слева + рабочее окно чата справа */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               <div className="space-y-2">
-                <div className="text-xs font-bold uppercase text-slate-500 px-1">
-                  Диалоги с поставщиками ({threads.length})
+                <div className="flex items-center justify-between px-1">
+                  <div className="text-xs font-bold uppercase text-slate-500">
+                    Диалоги с поставщиками ({threads.length})
+                  </div>
+                  <button
+                    onClick={() => {
+                      setSelectedThreadId(null);
+                      setPasteChatText("");
+                    }}
+                    className="text-xs font-bold text-blue-900 hover:underline"
+                  >
+                    + Новый диалог
+                  </button>
                 </div>
+
                 {threads.length === 0 ? (
                   <div className="bg-white p-5 rounded-2xl border border-slate-200 text-xs text-slate-500">
-                    Чатов пока нет. Скопируйте первый диалог из Alibaba и нажмите «Вставить чат из буфера».
+                    Чатов пока нет.
                   </div>
                 ) : (
                   threads.map((t) => {
@@ -1158,7 +1175,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                           </span>
                         </div>
 
-                        {/* Умные флажки товаров */}
                         <div className="flex flex-wrap gap-1.5">
                           {flagsForSup.map((f) => (
                             <span
@@ -1177,7 +1193,9 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                                 ? "⛔"
                                 : "🔴"}{" "}
                               {f.product_name}
-                              {f.offered_price ? ` (${f.offered_price} ${f.currency})` : ""}
+                              {f.offered_price
+                                ? ` (${Number(f.offered_price).toLocaleString("ru-RU")} ${f.currency})`
+                                : ""}
                             </span>
                           ))}
                         </div>
@@ -1197,11 +1215,10 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                 )}
               </div>
 
-              {/* Правая колонка: детали чата, флажки, перевод, генератор и пересборка ответа */}
               <div className="lg:col-span-2">
                 {!activeThread ? (
                   <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center text-xs text-slate-500">
-                    Выберите диалог с поставщиком слева или вставьте новую переписку сверху.
+                    Выберите диалог слева или нажмите «+ Новый диалог» и вставьте переписку нового поставщика.
                   </div>
                 ) : (
                   <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4">
@@ -1213,17 +1230,33 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                               activeThread.suppliers?.name}
                           </h2>
                           <div className="text-xs text-slate-500">
-                            Язык чата: <b>{activeThread.supplier_language === "zh" ? "Китайский" : "Английский"}</b> • Статус:{" "}
+                            Язык ответа:{" "}
+                            <b>
+                              {activeThread.supplier_language === "zh"
+                                ? "Китайский"
+                                : "Английский"}
+                            </b>{" "}
+                            • Статус:{" "}
                             <b>
                               {activeThread.suppliers?.is_verified
                                 ? "Подтверждён в базе"
-                                : "Черновик (ожидаем подтверждения товаров)"}
+                                : "Черновик"}
                             </b>
                           </div>
                         </div>
+                        {activeThread.suppliers && (
+                          <button
+                            onClick={() => handleDeleteSupplier(activeThread.suppliers)}
+                            disabled={deletingSupplierId === activeThread.suppliers.id}
+                            className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold rounded-xl"
+                          >
+                            {deletingSupplierId === activeThread.suppliers.id
+                              ? "Удаляем..."
+                              : "🗑 Удалить поставщика"}
+                          </button>
+                        )}
                       </div>
 
-                      {/* Флажки товаров и привязка к кейсам */}
                       <div className="flex flex-wrap gap-2 pt-1">
                         {productFlags
                           .filter((f) => f.supplier_id === activeThread.supplier_id)
@@ -1247,12 +1280,13 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                               </b>{" "}
                               {f.product_name}
                               {f.cases ? ` → Кейс #${f.cases.case_code}` : ""}
-                              {f.offered_price ? ` • ${f.offered_price} ${f.currency}` : ""}
+                              {f.offered_price
+                                ? ` • ${Number(f.offered_price).toLocaleString("ru-RU")} ${f.currency}`
+                                : ""}
                             </div>
                           ))}
                       </div>
 
-                      {/* Память об отказах поставщика */}
                       {Array.isArray(activeThread.suppliers?.excluded_items) &&
                         activeThread.suppliers.excluded_items.length > 0 && (
                           <div className="text-xs bg-slate-100 text-slate-700 px-3 py-2 rounded-xl">
@@ -1262,7 +1296,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                         )}
                     </div>
 
-                    {/* Лента сообщений */}
                     <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
                       {activeThreadMessages.map((m) => (
                         <div
@@ -1288,7 +1321,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                       ))}
                     </div>
 
-                    {/* Блок предлагаемого ответа + диалог с ИИ ("сбить цену" и т.д.) */}
                     {latestMessageWithDraft && (
                       <div className="bg-emerald-50/70 border border-emerald-200 p-4 rounded-2xl space-y-3">
                         <div className="flex items-center justify-between">
@@ -1313,7 +1345,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                           </div>
                         )}
 
-                        {/* Живая команда для ИИ */}
                         <div className="flex flex-col sm:flex-row gap-2 pt-1">
                           <input
                             value={refineInstruction}
@@ -1352,7 +1383,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
           </div>
         )}
 
-        {/* РАЗДЕЛ 2: КЕЙСЫ И ТОВАРЫ */}
         {section === "cases" && (
           <div className="space-y-4">
             <div className="bg-white p-3 rounded-2xl border border-slate-200 flex gap-2">
@@ -1509,7 +1539,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                                 <div key={mf.id}>
                                   • <b>{sup?.company_name || sup?.name}</b>:{" "}
                                   {mf.offered_price
-                                    ? `${mf.offered_price} ${mf.currency}`
+                                    ? `${Number(mf.offered_price).toLocaleString("ru-RU")} ${mf.currency}`
                                     : "подтверждён"}{" "}
                                   {mf.notes ? `(${mf.notes})` : ""}
                                 </div>
@@ -1579,13 +1609,14 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                 <button className="px-4 py-2.5 bg-blue-950 text-white font-bold rounded-xl">
                   Сохранить
                 </button>
-                {itemSavedToast && <span className="ml-2 text-emerald-700 font-bold">{itemSavedToast}</span>}
+                {itemSavedToast && (
+                  <span className="ml-2 text-emerald-700 font-bold">{itemSavedToast}</span>
+                )}
               </form>
             )}
           </div>
         )}
 
-        {/* РАЗДЕЛ 3: БАЗА ПОСТАВЩИКОВ */}
         {section === "suppliers" && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1642,30 +1673,39 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                             : "⏳ Черновик (пока без подтверждённых товаров)"}
                         </div>
                       </div>
-                      <button
-                        onClick={() => {
-                          setEditingSupplierId(s.id);
-                          setSupplierForm({
-                            company_name: s.company_name || s.name || "",
-                            country: s.country || "Китай",
-                            city: s.city || "",
-                            contact_person: s.contact_person || "",
-                            email: s.email || "",
-                            wechat: s.wechat || "",
-                            whatsapp: s.whatsapp || "",
-                            alibaba_url: s.alibaba_url || "",
-                            url_1688: s.url_1688 || "",
-                            searched_items: s.searched_items || "",
-                            price_response: s.price_response || "",
-                            supplier_notes: s.supplier_notes || "",
-                            verification_status: s.verification_status || "В работе",
-                          });
-                          setSupplierModalOpen(true);
-                        }}
-                        className="text-xs font-bold text-blue-900"
-                      >
-                        Изменить
-                      </button>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <button
+                          onClick={() => {
+                            setEditingSupplierId(s.id);
+                            setSupplierForm({
+                              company_name: s.company_name || s.name || "",
+                              country: s.country || "Китай",
+                              city: s.city || "",
+                              contact_person: s.contact_person || "",
+                              email: s.email || "",
+                              wechat: s.wechat || "",
+                              whatsapp: s.whatsapp || "",
+                              alibaba_url: s.alibaba_url || "",
+                              url_1688: s.url_1688 || "",
+                              searched_items: s.searched_items || "",
+                              price_response: s.price_response || "",
+                              supplier_notes: s.supplier_notes || "",
+                              verification_status: s.verification_status || "В работе",
+                            });
+                            setSupplierModalOpen(true);
+                          }}
+                          className="text-xs font-bold text-blue-900"
+                        >
+                          Изменить
+                        </button>
+                        <button
+                          onClick={() => handleDeleteSupplier(s)}
+                          disabled={deletingSupplierId === s.id}
+                          className="text-xs font-bold text-red-600 hover:text-red-800"
+                        >
+                          {deletingSupplierId === s.id ? "..." : "Удалить"}
+                        </button>
+                      </div>
                     </div>
 
                     {flags.length > 0 && (
@@ -1687,7 +1727,9 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                               ? "⛔"
                               : "🔴"}{" "}
                             {f.product_name}
-                            {f.offered_price ? ` — ${f.offered_price} ${f.currency}` : ""}
+                            {f.offered_price
+                              ? ` — ${Number(f.offered_price).toLocaleString("ru-RU")} ${f.currency}`
+                              : ""}
                           </span>
                         ))}
                       </div>
@@ -1705,7 +1747,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
           </div>
         )}
 
-        {/* РАЗДЕЛ 4: ЗАДАЧИ */}
         {section === "tasks" && (
           <div className="space-y-4">
             <h1 className="text-lg font-bold">Задачи и пометки</h1>
@@ -1748,7 +1789,11 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                 key={t.id}
                 className="bg-white p-3.5 rounded-2xl border flex justify-between items-center text-xs"
               >
-                <span className={t.status === "Готово" ? "line-through text-slate-400" : "font-bold"}>
+                <span
+                  className={
+                    t.status === "Готово" ? "line-through text-slate-400" : "font-bold"
+                  }
+                >
                   {t.title}
                 </span>
                 <button
@@ -1763,7 +1808,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         )}
       </main>
 
-      {/* Нижняя навигация на телефоне */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-white border-t flex justify-around py-2 z-40">
         {[
           { id: "ai_chats", label: "ИИ Чаты" },
@@ -1783,7 +1827,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         ))}
       </nav>
 
-      {/* Модалка создания кейса */}
       {showCreateCase && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
@@ -1892,7 +1935,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         </div>
       )}
 
-      {/* Модалка добавления товара в кейс */}
       {addItemOpen && activeCase && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
@@ -1919,7 +1961,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         </div>
       )}
 
-      {/* Модалка поставщика */}
       {supplierModalOpen && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
