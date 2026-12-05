@@ -47,11 +47,12 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
 
-  // Данные ИИ-чатов и умных флажков
+  // ИИ-чаты и умные флажки
   const [threads, setThreads] = useState<any[]>([]);
   const [threadMessages, setThreadMessages] = useState<any[]>([]);
   const [productFlags, setProductFlags] = useState<any[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [appendToSelectedThread, setAppendToSelectedThread] = useState(false);
 
   const [pasteChatText, setPasteChatText] = useState("");
   const [pasteUserHint, setPasteUserHint] = useState("");
@@ -62,10 +63,22 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const [refiningReply, setRefiningReply] = useState(false);
   const [copiedToast, setCopiedToast] = useState("");
 
-  // Сравнение цен ИИ
+  // Сравнение цен по товару
   const [compareQuery, setCompareQuery] = useState("");
   const [comparingPrices, setComparingPrices] = useState(false);
   const [compareResult, setCompareResult] = useState<any | null>(null);
+
+  // Генерация кейса из ТЗ клиента с помощью ИИ
+  const [tzModalOpen, setTzModalOpen] = useState(false);
+  const [tzClientName, setTzClientName] = useState("");
+  const [tzText, setTzText] = useState("");
+  const [tzPhotoUrl, setTzPhotoUrl] = useState("");
+  const [parsingTz, setParsingTz] = useState(false);
+  const [tzAdvice, setTzAdvice] = useState<string | null>(null);
+
+  // Финальный отчёт для клиента по кейсу
+  const [buildingClientReport, setBuildingClientReport] = useState(false);
+  const [clientReport, setClientReport] = useState<any | null>(null);
 
   // Кейсы и товары
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
@@ -250,17 +263,18 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       excluded_items: s.excluded_items || [],
     }));
 
-    // Передаём открытый тред только если он уже выбран и мы дополняем переписку
-    const existingThreadContext = activeThread
-      ? {
-          thread_id: activeThread.id,
-          supplier_id: activeThread.supplier_id,
-          supplier_name:
-            activeThread.suppliers?.company_name || activeThread.suppliers?.name,
-          excluded_items: activeThread.suppliers?.excluded_items || [],
-          recent_messages: activeThreadMessages.slice(-6),
-        }
-      : null;
+    // Передаём текущий тред только если пользователь явно включил "Дополнить этот чат"
+    const existingThreadContext =
+      appendToSelectedThread && activeThread
+        ? {
+            thread_id: activeThread.id,
+            supplier_id: activeThread.supplier_id,
+            supplier_name:
+              activeThread.suppliers?.company_name || activeThread.suppliers?.name,
+            excluded_items: activeThread.suppliers?.excluded_items || [],
+            recent_messages: activeThreadMessages.slice(-6),
+          }
+        : null;
 
     try {
       const res = await fetch("/api/ai", {
@@ -296,8 +310,10 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         .filter((it: any) => it.flag_status === "green")
         .map((it: any) => it.product_name);
 
-      // Важно: не подставляем чужой activeThread?.supplier_id, если ИИ не нашёл совпадение
-      let supplierId = parsed.matched_supplier_id || null;
+      let supplierId =
+        parsed.matched_supplier_id ||
+        (appendToSelectedThread && activeThread ? activeThread.supplier_id : null);
+
       const cleanSupplierName = (
         parsed.supplier_name ||
         parsed.contact_person ||
@@ -353,8 +369,8 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         await supabase
           .from("suppliers")
           .update({
-            name: cleanSupplierName,
-            company_name: cleanSupplierName,
+            name: currentSup?.company_name || currentSup?.name || cleanSupplierName,
+            company_name: currentSup?.company_name || currentSup?.name || cleanSupplierName,
             contact_person: parsed.contact_person || currentSup?.contact_person || null,
             searched_items: mergedGreen.join(", ") || currentSup?.searched_items || null,
             excluded_items: mergedExcluded,
@@ -386,7 +402,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         await supabase
           .from("supplier_threads")
           .update({
-            title: cleanSupplierName,
             supplier_language: parsed.supplier_language || "en",
             last_summary: parsed.incoming_summary_ru || "",
             updated_at: new Date().toISOString(),
@@ -453,11 +468,174 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
 
       setPasteChatText("");
       setPasteUserHint("");
+      setAppendToSelectedThread(false);
       await loadData();
     } catch (err: any) {
       alert("Ошибка обработки: " + (err?.message || String(err)));
     } finally {
       setAiProcessing(false);
+    }
+  }
+
+  // Создание кейса из ТЗ клиента + советы по поиску
+  async function handleTzFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.type.startsWith("image/")) {
+      const url = await uploadPhotoToStorage(file, "tz");
+      if (url) setTzPhotoUrl(url);
+      return;
+    }
+    const text = await file.text();
+    if (text.trim()) {
+      setTzText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+    }
+  }
+
+  async function handleCreateCaseFromTz(e: React.FormEvent) {
+    e.preventDefault();
+    if (!tzText.trim()) return;
+    setParsingTz(true);
+    try {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "parse_tz_to_case",
+          tzText: tzText.trim(),
+          clientName: tzClientName.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert("Ошибка разбора ТЗ: " + (data.error || ""));
+        return;
+      }
+
+      const p = data.result;
+      const itemsArr = Array.isArray(p.items) && p.items.length > 0
+        ? p.items
+        : [{ name: p.title || "Товар из ТЗ", description: tzText.trim(), quantity: 1, target_price: 0, currency: "USD" }];
+
+      const { data: createdCase, error: caseErr } = await supabase
+        .from("cases")
+        .insert({
+          title: (p.title || "Кейс из ТЗ клиента").trim(),
+          client_name: (p.client_name || tzClientName || "Покупатель").trim(),
+          product_category: itemsArr[0].name,
+          required_quantity: Number(itemsArr[0].quantity || 1),
+          target_price: Number(itemsArr[0].target_price || 0),
+          currency: itemsArr[0].currency || "USD",
+          status: "В работе",
+          priority: p.priority || "Средний",
+          description: p.description || tzText.trim(),
+          manager_notes: p.search_advice || null,
+          created_by: initialUser.id,
+        })
+        .select()
+        .single();
+
+      if (caseErr || !createdCase) {
+        alert("Ошибка создания кейса: " + (caseErr?.message || ""));
+        return;
+      }
+
+      await supabase.from("case_items").insert(
+        itemsArr.map((it: any, idx: number) => ({
+          case_id: createdCase.id,
+          name: it.name,
+          description: it.description || null,
+          quantity: Number(it.quantity || 1),
+          target_price: Number(it.target_price || 0),
+          currency: it.currency || "USD",
+          photo_url: idx === 0 && tzPhotoUrl ? tzPhotoUrl : null,
+          work_status: "Не приступал",
+          sort_order: idx,
+        }))
+      );
+
+      setTzAdvice(p.search_advice || "Кейс создан.");
+      setTzText("");
+      setTzPhotoUrl("");
+      setTzModalOpen(false);
+      setSection("cases");
+      setSelectedCaseId(createdCase.id);
+      setClientReport(null);
+      await loadData();
+    } finally {
+      setParsingTz(false);
+    }
+  }
+
+  // Финальный отчёт для клиента по выбранному кейсу
+  async function handleBuildClientReport() {
+    if (!activeCase) return;
+    setBuildingClientReport(true);
+    try {
+      const relevantFlags = productFlags.filter(
+        (f) =>
+          f.case_id === activeCase.id ||
+          activeCaseItems.some(
+            (it) => it.name.toLowerCase() === (f.product_name || "").toLowerCase()
+          )
+      );
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "build_client_report",
+          caseInfo: activeCase,
+          itemsInfo: activeCaseItems,
+          flagsInfo: relevantFlags,
+          suppliersInfo: suppliers.map((s) => ({
+            id: s.id,
+            name: s.company_name || s.name,
+            excluded_items: s.excluded_items || [],
+            price_response: s.price_response,
+            supplier_notes: s.supplier_notes,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert("Ошибка формирования отчёта: " + (data.error || ""));
+        return;
+      }
+      setClientReport(data.result);
+    } finally {
+      setBuildingClientReport(false);
+    }
+  }
+
+  async function handleCopyClientReport() {
+    if (!clientReport || !activeCase) return;
+    const rowsText = (clientReport.rows || [])
+      .map(
+        (r: any, idx: number) =>
+          `${idx + 1}. ${r.item_name} | Поставщик: ${r.supplier_name} (${r.status_label})\n   Цена: ${r.price_info} | MOQ: ${r.moq} | Сроки/условия: ${r.lead_time}\n   Плюсы/минусы: ${r.pros_cons}\n   Итог: ${r.verdict}`
+      )
+      .join("\n\n");
+
+    const fullText = `ОТЧЁТ ПО ПОИСКУ ТОВАРОВ — КЕЙС #${activeCase.case_code}: ${activeCase.title}
+Клиент: ${activeCase.client_name}
+
+ИТОГ ДЛЯ КЛИЕНТА:
+${clientReport.executive_summary}
+
+ФИКСАЦИЯ ТЗ И НЮАНСЫ:
+${clientReport.tz_check}
+
+СРАВНЕНИЕ ПОСТАВЩИКОВ И ПРЕДЛОЖЕНИЙ:
+${rowsText}
+
+ДАЛЬНЕЙШИЕ ШАГИ:
+${clientReport.next_steps}`;
+
+    try {
+      await navigator.clipboard.writeText(fullText);
+      alert("Полный отчёт для клиента скопирован в буфер обмена!");
+    } catch {
+      alert("Не удалось скопировать автоматически.");
     }
   }
 
@@ -560,7 +738,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     }
   }
 
-  // Удаление поставщика (вместе с его тредами и флажками по каскаду)
   async function handleDeleteSupplier(supplier: any) {
     const label = supplier.company_name || supplier.name || "этого поставщика";
     if (!window.confirm(`Удалить поставщика «${label}» и его переписки?`)) return;
@@ -639,7 +816,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       upsert: true,
     });
     if (error) {
-      alert("Ошибка загрузки фото: " + error.message);
+      alert("Ошибка загрузки файла: " + error.message);
       return null;
     }
     const { data } = supabase.storage.from("supplyflow-files").getPublicUrl(path);
@@ -922,15 +1099,23 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
             </div>
           </div>
 
-          <button
-            onClick={() => {
-              setDraftItems([emptyDraftItem()]);
-              setShowCreateCase(true);
-            }}
-            className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm rounded-xl shadow transition text-center"
-          >
-            + Создать кейс
-          </button>
+          <div className="space-y-2">
+            <button
+              onClick={() => setTzModalOpen(true)}
+              className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow transition text-center"
+            >
+              ✨ Создать кейс из ТЗ (ИИ)
+            </button>
+            <button
+              onClick={() => {
+                setDraftItems([emptyDraftItem()]);
+                setShowCreateCase(true);
+              }}
+              className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow transition text-center"
+            >
+              + Создать кейс вручную
+            </button>
+          </div>
 
           <nav className="space-y-1.5">
             {[
@@ -948,6 +1133,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                 onClick={() => {
                   setSection(nav.id as any);
                   setSelectedItemId(null);
+                  setClientReport(null);
                   if (nav.id !== "cases") setSelectedCaseId(null);
                 }}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-semibold transition ${
@@ -977,10 +1163,10 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         <span className="font-bold text-base">SupplyFlow AI</span>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => loadData()}
-            className="px-2.5 py-1.5 bg-slate-800 text-slate-200 text-xs font-bold rounded-lg"
+            onClick={() => setTzModalOpen(true)}
+            className="px-2.5 py-1.5 bg-emerald-600 text-white text-xs font-bold rounded-lg"
           >
-            ↻
+            ✨ ТЗ
           </button>
           <button
             onClick={() => {
@@ -1007,7 +1193,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                     ИИ-Ассистент по чатам Alibaba
                   </h1>
                   <p className="text-xs text-slate-500">
-                    Для нового поставщика нажмите «+ Новый диалог», чтобы чат не склеился с прошлым
+                    Новый поставщик создаётся отдельной карточкой; чтобы дополнить открытый чат — отметьте «Дополнить этот чат»
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1015,7 +1201,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                     onClick={() => loadData()}
                     className="px-3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl"
                   >
-                    ↻ Обновить чаты
+                    ↻ Обновить
                   </button>
                   <button
                     onClick={handleOneClickPasteAndAnalyze}
@@ -1026,6 +1212,19 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                   </button>
                 </div>
               </div>
+
+              {activeThread && (
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={appendToSelectedThread}
+                    onChange={(e) => setAppendToSelectedThread(e.target.checked)}
+                    className="rounded"
+                  />
+                  Дополнить открытый диалог с «
+                  {activeThread.suppliers?.company_name || activeThread.suppliers?.name}»
+                </label>
+              )}
 
               {aiWarningBanner && (
                 <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs font-bold text-amber-950">
@@ -1059,7 +1258,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               </div>
             </div>
 
-            {/* Сравнение цен по товару */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                 <span className="text-xs font-bold uppercase text-blue-950 shrink-0">
@@ -1068,7 +1266,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                 <input
                   value={compareQuery}
                   onChange={(e) => setCompareQuery(e.target.value)}
-                  placeholder="Введите товар (напр. H200 SERVER или NVIDIA H100)..."
+                  placeholder="Введите товар для сравнения всех поставщиков..."
                   className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm"
                 />
                 <button
@@ -1130,6 +1328,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                   <button
                     onClick={() => {
                       setSelectedThreadId(null);
+                      setAppendToSelectedThread(false);
                       setPasteChatText("");
                     }}
                     className="text-xs font-bold text-blue-900 hover:underline"
@@ -1218,7 +1417,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               <div className="lg:col-span-2">
                 {!activeThread ? (
                   <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center text-xs text-slate-500">
-                    Выберите диалог слева или нажмите «+ Новый диалог» и вставьте переписку нового поставщика.
+                    Выберите диалог слева или вставьте переписку нового поставщика.
                   </div>
                 ) : (
                   <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4">
@@ -1396,19 +1595,27 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
 
             {!selectedCaseId ? (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h1 className="text-lg sm:text-xl font-bold text-slate-900">
                     Заказы и кейсы
                   </h1>
-                  <button
-                    onClick={() => {
-                      setDraftItems([emptyDraftItem()]);
-                      setShowCreateCase(true);
-                    }}
-                    className="px-4 py-2 bg-blue-950 text-white text-xs sm:text-sm font-bold rounded-xl"
-                  >
-                    + Создать кейс
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setTzModalOpen(true)}
+                      className="px-3.5 py-2 bg-emerald-600 text-white text-xs sm:text-sm font-bold rounded-xl"
+                    >
+                      ✨ Кейс из ТЗ
+                    </button>
+                    <button
+                      onClick={() => {
+                        setDraftItems([emptyDraftItem()]);
+                        setShowCreateCase(true);
+                      }}
+                      className="px-4 py-2 bg-blue-950 text-white text-xs sm:text-sm font-bold rounded-xl"
+                    >
+                      + Создать кейс
+                    </button>
+                  </div>
                 </div>
 
                 {filteredCases.map((c) => {
@@ -1422,6 +1629,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                       onClick={() => {
                         setSelectedCaseId(c.id);
                         setSelectedItemId(null);
+                        setClientReport(null);
                       }}
                       className="bg-white p-4 rounded-2xl border border-slate-200 hover:border-blue-900 cursor-pointer space-y-2"
                     >
@@ -1459,14 +1667,26 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               </div>
             ) : !activeItem ? (
               <div className="space-y-4">
-                <div className="flex justify-between items-center">
+                <div className="flex flex-wrap justify-between items-center gap-2">
                   <button
-                    onClick={() => setSelectedCaseId(null)}
+                    onClick={() => {
+                      setSelectedCaseId(null);
+                      setClientReport(null);
+                    }}
                     className="text-xs sm:text-sm font-bold text-blue-900"
                   >
                     ← Все кейсы
                   </button>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={handleBuildClientReport}
+                      disabled={buildingClientReport}
+                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl"
+                    >
+                      {buildingClientReport
+                        ? "Собираем отчёт..."
+                        : "📊 Отчёт для клиента"}
+                    </button>
                     <button
                       onClick={() => setAddItemOpen(true)}
                       className="px-3.5 py-2 bg-blue-950 text-white text-xs font-bold rounded-xl"
@@ -1482,13 +1702,95 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                   </div>
                 </div>
 
+                {/* Финальный отчёт агента для клиента */}
+                {clientReport && (
+                  <div className="bg-white p-5 rounded-2xl border-2 border-emerald-500 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+                      <div>
+                        <div className="text-xs font-bold uppercase text-emerald-700">
+                          Готовый отчёт агента для покупателя
+                        </div>
+                        <h2 className="text-base font-bold text-slate-900">
+                          Кейс #{activeCase.case_code}: {activeCase.title} ({activeCase.client_name})
+                        </h2>
+                      </div>
+                      <button
+                        onClick={handleCopyClientReport}
+                        className="px-3.5 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl"
+                      >
+                        📋 Скопировать отчёт клиенту
+                      </button>
+                    </div>
+
+                    <div className="text-xs bg-emerald-50 p-3 rounded-xl text-emerald-950 space-y-1">
+                      <div>
+                        <b>Итог поиска:</b> {clientReport.executive_summary}
+                      </div>
+                      <div>
+                        <b>Фиксация ТЗ и нюансы:</b> {clientReport.tz_check}
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700">
+                            <th className="p-2 border">Товар</th>
+                            <th className="p-2 border">Поставщик</th>
+                            <th className="p-2 border">Цена</th>
+                            <th className="p-2 border">MOQ</th>
+                            <th className="p-2 border">Сроки / условия</th>
+                            <th className="p-2 border">Плюсы и минусы</th>
+                            <th className="p-2 border">Вывод агента</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(clientReport.rows || []).map((r: any, idx: number) => (
+                            <tr key={idx}>
+                              <td className="p-2 border font-bold">{r.item_name}</td>
+                              <td className="p-2 border">
+                                {r.supplier_name} <br />
+                                <span className="text-[11px] text-slate-500">
+                                  ({r.status_label})
+                                </span>
+                              </td>
+                              <td className="p-2 border font-bold text-blue-900">
+                                {r.price_info}
+                              </td>
+                              <td className="p-2 border">{r.moq}</td>
+                              <td className="p-2 border">{r.lead_time}</td>
+                              <td className="p-2 border">{r.pros_cons}</td>
+                              <td className="p-2 border font-semibold text-emerald-900">
+                                {r.verdict}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="text-xs bg-slate-50 p-3 rounded-xl text-slate-700">
+                      <b>Следующий шаг:</b> {clientReport.next_steps}
+                    </div>
+                  </div>
+                )}
+
                 <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
                   <div className="text-xs font-bold text-blue-900">
                     КЕЙС #{activeCase.case_code} • Покупатель: {activeCase.client_name}
                   </div>
                   <h1 className="text-xl font-bold">{activeCase.title}</h1>
                   {activeCase.description && (
-                    <p className="text-xs text-slate-600">{activeCase.description}</p>
+                    <p className="text-xs text-slate-600 whitespace-pre-wrap">
+                      {activeCase.description}
+                    </p>
+                  )}
+                  {activeCase.manager_notes && (
+                    <div className="text-xs bg-blue-50 border border-blue-100 p-3 rounded-xl text-blue-950 whitespace-pre-wrap">
+                      <b>Советы ИИ по поиску и пометки:</b>
+                      <br />
+                      {activeCase.manager_notes}
+                    </div>
                   )}
 
                   {editCaseOpen && (
@@ -1499,12 +1801,12 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                         className="w-full p-2 border rounded-xl"
                       />
                       <textarea
-                        rows={2}
+                        rows={3}
                         value={editCaseForm.manager_notes}
                         onChange={(e) =>
                           setEditCaseForm({ ...editCaseForm, manager_notes: e.target.value })
                         }
-                        placeholder="Пометки по кейсу"
+                        placeholder="Советы по поиску и пометки по кейсу"
                         className="w-full p-2 border rounded-xl"
                       />
                       <button className="px-4 py-2 bg-blue-950 text-white font-bold rounded-xl">
@@ -1524,7 +1826,17 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                         key={item.id}
                         className="bg-white p-4 rounded-2xl border border-slate-200 space-y-2"
                       >
+                        {item.photo_url && (
+                          <img
+                            src={item.photo_url}
+                            alt={item.name}
+                            className="w-full h-36 object-cover rounded-xl"
+                          />
+                        )}
                         <div className="font-bold text-base">{item.name}</div>
+                        {item.description && (
+                          <div className="text-xs text-slate-600">{item.description}</div>
+                        )}
                         <div className="text-xs text-blue-900 font-semibold">
                           {item.quantity || 1} шт • Цель: {item.target_price || "—"} {item.currency}
                         </div>
@@ -1587,6 +1899,15 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                   value={itemEditForm.name}
                   onChange={(e) => setItemEditForm({ ...itemEditForm, name: e.target.value })}
                   className="w-full p-2.5 border rounded-xl font-bold text-sm"
+                />
+                <textarea
+                  rows={2}
+                  value={itemEditForm.description}
+                  onChange={(e) =>
+                    setItemEditForm({ ...itemEditForm, description: e.target.value })
+                  }
+                  placeholder="Характеристики товара"
+                  className="w-full p-2.5 border rounded-xl"
                 />
                 <textarea
                   rows={3}
@@ -1827,6 +2148,58 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         ))}
       </nav>
 
+      {/* Модалка создания кейса из ТЗ клиента */}
+      {tzModalOpen && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleCreateCaseFromTz}
+            className="bg-white rounded-2xl max-w-xl w-full p-5 max-h-[90vh] overflow-y-auto space-y-3 text-xs"
+          >
+            <div className="flex justify-between items-center border-b pb-2">
+              <b className="text-base">✨ Создать кейс из ТЗ покупателя</b>
+              <button type="button" onClick={() => setTzModalOpen(false)}>
+                Закрыть
+              </button>
+            </div>
+            <input
+              value={tzClientName}
+              onChange={(e) => setTzClientName(e.target.value)}
+              placeholder="Имя клиента / покупателя (необязательно)"
+              className="w-full p-2.5 border rounded-xl"
+            />
+            <textarea
+              required
+              rows={6}
+              value={tzText}
+              onChange={(e) => setTzText(e.target.value)}
+              placeholder="Вставьте сообщение или ТЗ от покупателя: что нужно найти, характеристики, кол-во, бюджет..."
+              className="w-full p-2.5 border rounded-xl"
+            />
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="cursor-pointer px-3 py-1.5 bg-slate-100 border rounded-xl font-semibold">
+                📎 Прикрепить файл ТЗ или фото товара
+                <input
+                  type="file"
+                  accept=".txt,.csv,.md,image/*"
+                  onChange={handleTzFileUpload}
+                  className="hidden"
+                />
+              </label>
+              {tzPhotoUrl && <span className="text-emerald-700 font-bold">Фото прикреплено ✓</span>}
+            </div>
+            <button
+              disabled={parsingTz}
+              className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl"
+            >
+              {parsingTz
+                ? "ИИ разбирает ТЗ и готовит советы по поиску..."
+                : "Разобрать ТЗ и создать кейс"}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Модалка создания кейса вручную */}
       {showCreateCase && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
@@ -1873,7 +2246,17 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                       p.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r))
                     )
                   }
-                  placeholder="Название товара (напр. NVIDIA H100) *"
+                  placeholder="Название товара *"
+                  className="w-full p-2 bg-white border rounded-xl"
+                />
+                <input
+                  value={it.description}
+                  onChange={(e) =>
+                    setDraftItems((p) =>
+                      p.map((r, i) => (i === idx ? { ...r, description: e.target.value } : r))
+                    )
+                  }
+                  placeholder="Характеристики / требования к товару"
                   className="w-full p-2 bg-white border rounded-xl"
                 />
                 <div className="flex gap-2">
