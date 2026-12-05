@@ -50,13 +50,35 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const supabase = createClient();
 
   const [profile, setProfile] = useState(initialProfile);
-  const [section, setSection] = useState<"cases" | "suppliers" | "tasks">("cases");
+  const [section, setSection] = useState<"ai_chats" | "cases" | "suppliers" | "tasks">("ai_chats");
+
   const [cases, setCases] = useState<any[]>([]);
   const [allItems, setAllItems] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [caseFiles, setCaseFiles] = useState<any[]>([]);
 
+  // Данные ИИ-чатов и умных флажков
+  const [threads, setThreads] = useState<any[]>([]);
+  const [threadMessages, setThreadMessages] = useState<any[]>([]);
+  const [productFlags, setProductFlags] = useState<any[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+
+  const [pasteChatText, setPasteChatText] = useState("");
+  const [pasteUserHint, setPasteUserHint] = useState("");
+  const [aiProcessing, setAiProcessing] = useState(false);
+  const [aiWarningBanner, setAiWarningBanner] = useState<string | null>(null);
+
+  const [refineInstruction, setRefineInstruction] = useState("");
+  const [refiningReply, setRefiningReply] = useState(false);
+  const [copiedToast, setCopiedToast] = useState("");
+
+  // Сравнение цен ИИ
+  const [compareQuery, setCompareQuery] = useState("");
+  const [comparingPrices, setComparingPrices] = useState(false);
+  const [compareResult, setCompareResult] = useState<any | null>(null);
+
+  // Кейсы и товары
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -119,8 +141,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     supplier_notes: "",
     verification_status: "В работе",
   });
-  const [aiQuery, setAiQuery] = useState("");
-  const [aiAnswer, setAiAnswer] = useState<string>("");
 
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newTaskCaseId, setNewTaskCaseId] = useState("");
@@ -128,7 +148,17 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const [newTaskNote, setNewTaskNote] = useState("");
 
   const loadData = useCallback(async () => {
-    const [profRes, casesRes, itemsRes, suppsRes, tasksRes, filesRes] = await Promise.all([
+    const [
+      profRes,
+      casesRes,
+      itemsRes,
+      suppsRes,
+      tasksRes,
+      filesRes,
+      threadsRes,
+      msgsRes,
+      flagsRes,
+    ] = await Promise.all([
       supabase.from("profiles").select("*").eq("id", initialUser.id).single(),
       supabase
         .from("cases")
@@ -137,8 +167,23 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         .order("created_at", { ascending: false }),
       supabase.from("case_items").select("*").order("sort_order", { ascending: true }),
       supabase.from("suppliers").select("*").order("created_at", { ascending: false }),
-      supabase.from("tasks").select("*, cases(case_code, title)").order("created_at", { ascending: false }),
+      supabase
+        .from("tasks")
+        .select("*, cases(case_code, title)")
+        .order("created_at", { ascending: false }),
       supabase.from("files").select("*").order("created_at", { ascending: false }),
+      supabase
+        .from("supplier_threads")
+        .select("*, suppliers(*)")
+        .order("updated_at", { ascending: false }),
+      supabase
+        .from("thread_messages")
+        .select("*")
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("supplier_product_flags")
+        .select("*, cases(case_code, title)")
+        .order("updated_at", { ascending: false }),
     ]);
 
     if (profRes.data) setProfile(profRes.data);
@@ -147,11 +192,383 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     setSuppliers(suppsRes.data || []);
     setTasks(tasksRes.data || []);
     setCaseFiles(filesRes.data || []);
+    setThreads(threadsRes.data || []);
+    setThreadMessages(msgsRes.data || []);
+    setProductFlags(flagsRes.data || []);
   }, [initialUser.id, supabase]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.id === selectedThreadId) || null,
+    [threads, selectedThreadId]
+  );
+
+  const activeThreadMessages = useMemo(
+    () => threadMessages.filter((m) => m.thread_id === selectedThreadId),
+    [threadMessages, selectedThreadId]
+  );
+
+  const latestMessageWithDraft = useMemo(() => {
+    for (let i = activeThreadMessages.length - 1; i >= 0; i--) {
+      if (activeThreadMessages[i].suggested_reply) return activeThreadMessages[i];
+    }
+    return null;
+  }, [activeThreadMessages]);
+
+  // Вставка переписки из буфера обмена в 1 клик и запуск ИИ
+  async function handleOneClickPasteAndAnalyze() {
+    try {
+      const clipText = await navigator.clipboard.readText();
+      if (!clipText || !clipText.trim()) {
+        alert("Буфер обмена пуст. Сначала скопируйте переписку в Alibaba (Ctrl+C).");
+        return;
+      }
+      setPasteChatText(clipText);
+      await runAiChatAnalysis(clipText, pasteUserHint);
+    } catch {
+      alert(
+        "Браузер не дал доступ к буферу автоматически — вставьте текст в поле ниже (Ctrl+V) и нажмите «Разобрать с ИИ»."
+      );
+    }
+  }
+
+  async function runAiChatAnalysis(rawText: string, hintText: string) {
+    if (!rawText.trim()) return;
+    setAiProcessing(true);
+    setAiWarningBanner(null);
+
+    const casesContext = cases.map((c) => ({
+      id: c.id,
+      case_code: c.case_code,
+      title: c.title,
+      client_name: c.client_name,
+      items: allItems
+        .filter((it) => it.case_id === c.id)
+        .map((it) => ({
+          id: it.id,
+          name: it.name,
+          quantity: it.quantity,
+          target_price: it.target_price,
+          currency: it.currency,
+        })),
+    }));
+
+    const suppliersContext = suppliers.map((s) => ({
+      id: s.id,
+      name: s.company_name || s.name,
+      is_verified: s.is_verified,
+      searched_items: s.searched_items,
+      excluded_items: s.excluded_items || [],
+    }));
+
+    const existingThreadContext = activeThread
+      ? {
+          thread_id: activeThread.id,
+          supplier_id: activeThread.supplier_id,
+          supplier_name:
+            activeThread.suppliers?.company_name || activeThread.suppliers?.name,
+          excluded_items: activeThread.suppliers?.excluded_items || [],
+          recent_messages: activeThreadMessages.slice(-6),
+        }
+      : null;
+
+    try {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "analyze_chat",
+          chatText: rawText,
+          userHint: hintText,
+          casesContext,
+          suppliersContext,
+          existingThreadContext,
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setAiProcessing(false);
+        alert("Ошибка ИИ: " + (data.error || "неизвестная ошибка"));
+        return;
+      }
+
+      const parsed = data.result;
+      if (parsed.warning) {
+        setAiWarningBanner(parsed.warning);
+      }
+
+      const itemsList = Array.isArray(parsed.items) ? parsed.items : [];
+      const hasGreen = itemsList.some((it: any) => it.flag_status === "green");
+      const rejectedNames = itemsList
+        .filter((it: any) => it.flag_status === "rejected")
+        .map((it: any) => it.product_name);
+      const greenNames = itemsList
+        .filter((it: any) => it.flag_status === "green")
+        .map((it: any) => it.product_name);
+
+      // 1. Находим или создаём поставщика
+      let supplierId = parsed.matched_supplier_id || activeThread?.supplier_id || null;
+      const cleanSupplierName = (parsed.supplier_name || "Новый поставщик Alibaba").trim();
+
+      if (!supplierId) {
+        const existingByName = suppliers.find(
+          (s) =>
+            (s.company_name || s.name || "").toLowerCase() ===
+            cleanSupplierName.toLowerCase()
+        );
+        if (existingByName) supplierId = existingByName.id;
+      }
+
+      if (!supplierId) {
+        const { data: createdSup, error: supErr } = await supabase
+          .from("suppliers")
+          .insert({
+            name: cleanSupplierName,
+            company_name: cleanSupplierName,
+            contact_person: parsed.contact_person || null,
+            searched_items: greenNames.join(", ") || null,
+            excluded_items: rejectedNames,
+            is_verified: hasGreen,
+            verification_status: hasGreen ? "Подтверждён (есть товар)" : "Черновик (ждём ответ)",
+          })
+          .select()
+          .single();
+
+        if (supErr || !createdSup) {
+          setAiProcessing(false);
+          alert("Ошибка сохранения поставщика: " + (supErr?.message || ""));
+          return;
+        }
+        supplierId = createdSup.id;
+      } else {
+        const currentSup = suppliers.find((s) => s.id === supplierId);
+        const mergedExcluded = Array.from(
+          new Set([...(currentSup?.excluded_items || []), ...rejectedNames])
+        );
+        const existingGreen = (currentSup?.searched_items || "")
+          .split(",")
+          .map((x: string) => x.trim())
+          .filter(Boolean);
+        const mergedGreen = Array.from(new Set([...existingGreen, ...greenNames]));
+
+        await supabase
+          .from("suppliers")
+          .update({
+            contact_person: parsed.contact_person || currentSup?.contact_person || null,
+            searched_items: mergedGreen.join(", ") || currentSup?.searched_items || null,
+            excluded_items: mergedExcluded,
+            is_verified: hasGreen ? true : currentSup?.is_verified || false,
+            verification_status:
+              hasGreen || currentSup?.is_verified
+                ? "Подтверждён (есть товар)"
+                : "Черновик (ждём ответ)",
+          })
+          .eq("id", supplierId);
+      }
+
+      // 2. Находим или создаём тред чата
+      let threadId =
+        activeThread && activeThread.supplier_id === supplierId
+          ? activeThread.id
+          : threads.find((t) => t.supplier_id === supplierId)?.id || null;
+
+      if (!threadId) {
+        const { data: createdThread } = await supabase
+          .from("supplier_threads")
+          .insert({
+            supplier_id: supplierId,
+            title: cleanSupplierName,
+            supplier_language: parsed.supplier_language || "en",
+            last_summary: parsed.incoming_summary_ru || "",
+            updated_at: new Date().toISOString(),
+          })
+          .select()
+          .single();
+        threadId = createdThread?.id;
+      } else {
+        await supabase
+          .from("supplier_threads")
+          .update({
+            supplier_language: parsed.supplier_language || "en",
+            last_summary: parsed.incoming_summary_ru || "",
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", threadId);
+      }
+
+      // 3. Сохраняем сообщение и черновик ответа ИИ
+      if (threadId) {
+        await supabase.from("thread_messages").insert({
+          thread_id: threadId,
+          sender: "supplier",
+          original_text: rawText.trim(),
+          russian_translation: parsed.incoming_summary_ru || "",
+          suggested_reply: parsed.suggested_reply || "",
+          suggested_reply_ru: parsed.suggested_reply_ru || "",
+          is_reply_confirmed: false,
+        });
+        setSelectedThreadId(threadId);
+      }
+
+      // 4. Обновляем флажки товаров (red / green / rejected)
+      for (const it of itemsList) {
+        const pName = (it.product_name || "").trim();
+        if (!pName) continue;
+
+        const existingFlag = productFlags.find(
+          (f) =>
+            f.supplier_id === supplierId &&
+            f.product_name.toLowerCase() === pName.toLowerCase()
+        );
+
+        const flagPayload = {
+          supplier_id: supplierId,
+          thread_id: threadId,
+          case_id:
+            it.flag_status === "green"
+              ? it.matched_case_id || existingFlag?.case_id || null
+              : null,
+          case_item_id:
+            it.flag_status === "green"
+              ? it.matched_case_item_id || existingFlag?.case_item_id || null
+              : null,
+          product_name: pName,
+          flag_status: it.flag_status || "red",
+          offered_price:
+            it.offered_price && Number(it.offered_price) > 0
+              ? Number(it.offered_price)
+              : existingFlag?.offered_price || null,
+          currency: it.currency || existingFlag?.currency || "USD",
+          moq: it.moq || existingFlag?.moq || null,
+          lead_time: it.lead_time || existingFlag?.lead_time || null,
+          notes: it.notes || existingFlag?.notes || null,
+          updated_at: new Date().toISOString(),
+        };
+
+        if (existingFlag) {
+          await supabase
+            .from("supplier_product_flags")
+            .update(flagPayload)
+            .eq("id", existingFlag.id);
+        } else {
+          await supabase.from("supplier_product_flags").insert(flagPayload);
+        }
+      }
+
+      setPasteChatText("");
+      setPasteUserHint("");
+      await loadData();
+    } catch (err: any) {
+      alert("Ошибка обработки: " + (err?.message || String(err)));
+    } finally {
+      setAiProcessing(false);
+    }
+  }
+
+  // Пересборка черновика ответа по команде менеджера ("сбей цену", "без доставки" и т.д.)
+  async function handleRefineDraftReply() {
+    if (!activeThread || !latestMessageWithDraft || !refineInstruction.trim()) return;
+    setRefiningReply(true);
+    try {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "refine_reply",
+          supplierName:
+            activeThread.suppliers?.company_name || activeThread.suppliers?.name,
+          supplierLanguage: activeThread.supplier_language || "en",
+          excludedItems: activeThread.suppliers?.excluded_items || [],
+          threadHistory: activeThreadMessages.slice(-8).map((m) => ({
+            sender: m.sender,
+            text: m.original_text,
+            ru: m.russian_translation,
+          })),
+          currentDraft: latestMessageWithDraft.suggested_reply,
+          instruction: refineInstruction.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert("Ошибка ИИ: " + (data.error || ""));
+        return;
+      }
+
+      await supabase
+        .from("thread_messages")
+        .update({
+          suggested_reply: data.result.suggested_reply,
+          suggested_reply_ru: data.result.suggested_reply_ru,
+          is_reply_confirmed: false,
+        })
+        .eq("id", latestMessageWithDraft.id);
+
+      setRefineInstruction("");
+      await loadData();
+    } finally {
+      setRefiningReply(false);
+    }
+  }
+
+  // Подтверждение ответа: сохраняем в историю как отправленное и копируем в буфер
+  async function handleConfirmAndCopyReply(msg: any) {
+    if (!msg?.suggested_reply || !activeThread) return;
+    try {
+      await navigator.clipboard.writeText(msg.suggested_reply);
+    } catch {}
+
+    await supabase
+      .from("thread_messages")
+      .update({ is_reply_confirmed: true })
+      .eq("id", msg.id);
+
+    await supabase.from("thread_messages").insert({
+      thread_id: activeThread.id,
+      sender: "me",
+      original_text: msg.suggested_reply,
+      russian_translation: msg.suggested_reply_ru || "",
+      is_reply_confirmed: true,
+    });
+
+    setCopiedToast("Ответ подтверждён, сохранён в историю и скопирован в буфер (Ctrl+V в Alibaba)!");
+    setTimeout(() => setCopiedToast(""), 4500);
+    await loadData();
+  }
+
+  // Сравнение цен по конкретному товару среди всех поставщиков
+  async function handleComparePrices() {
+    if (!compareQuery.trim()) return;
+    setComparingPrices(true);
+    try {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "compare_product",
+          productQuery: compareQuery.trim(),
+          flagsContext: productFlags,
+          suppliersContext: suppliers.map((s) => ({
+            id: s.id,
+            name: s.company_name || s.name,
+            excluded_items: s.excluded_items || [],
+            price_response: s.price_response,
+            searched_items: s.searched_items,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert("Ошибка сравнения: " + (data.error || ""));
+        return;
+      }
+      setCompareResult(data.result);
+    } finally {
+      setComparingPrices(false);
+    }
+  }
 
   const activeCase = useMemo(
     () => cases.find((c) => c.id === selectedCaseId) || null,
@@ -277,12 +694,8 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       sort_order: idx,
     }));
 
-    const { error: itemsError } = await supabase.from("case_items").insert(itemsPayload);
+    await supabase.from("case_items").insert(itemsPayload);
     setCreatingCase(false);
-
-    if (itemsError) {
-      alert("Кейс создан, но ошибка сохранения товаров: " + itemsError.message);
-    }
 
     setCaseForm({
       title: "",
@@ -361,11 +774,10 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   }
 
   async function handleQuickItemStatus(itemId: string, status: string) {
-    const { error } = await supabase
+    await supabase
       .from("case_items")
       .update({ work_status: status, updated_at: new Date().toISOString() })
       .eq("id", itemId);
-    if (error) return alert(error.message);
     await loadData();
   }
 
@@ -401,6 +813,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     if (!supplierForm.company_name.trim()) return;
 
     const payload = {
+      name: supplierForm.company_name.trim(),
       company_name: supplierForm.company_name.trim(),
       country: supplierForm.country.trim() || "Китай",
       city: supplierForm.city.trim() || null,
@@ -414,6 +827,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       price_response: supplierForm.price_response.trim() || null,
       supplier_notes: supplierForm.supplier_notes.trim() || null,
       verification_status: supplierForm.verification_status || "В работе",
+      is_verified: true,
     };
 
     const res = editingSupplierId
@@ -424,62 +838,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
 
     setSupplierModalOpen(false);
     setEditingSupplierId(null);
-    setSupplierForm({
-      company_name: "",
-      country: "Китай",
-      city: "",
-      contact_person: "",
-      email: "",
-      wechat: "",
-      whatsapp: "",
-      alibaba_url: "",
-      url_1688: "",
-      searched_items: "",
-      price_response: "",
-      supplier_notes: "",
-      verification_status: "В работе",
-    });
     await loadData();
-  }
-
-  function runSmartSupplierSearch() {
-    const q = aiQuery.trim().toLowerCase();
-    if (!q) {
-      setAiAnswer(
-        "Введите товар, цену или условие (например: «платы», «камеры до $5», «WeChat») — я отсортирую поставщиков по вашей базе."
-      );
-      return;
-    }
-    const keywords = q.split(/\s+/).filter(Boolean);
-    const ranked = suppliers
-      .map((s) => {
-        const hay =
-          `${s.company_name || ""} ${s.searched_items || ""} ${s.price_response || ""} ${s.supplier_notes || ""} ${s.city || ""} ${s.country || ""}`.toLowerCase();
-        const score = keywords.reduce((acc, kw) => acc + (hay.includes(kw) ? 1 : 0), 0);
-        return { s, score };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score);
-
-    if (ranked.length === 0) {
-      setAiAnswer(
-        `По запросу «${aiQuery}» совпадений в базе поставщиков пока не найдено. Проверьте написание или добавьте нового поставщика.`
-      );
-      return;
-    }
-
-    const lines = ranked.slice(0, 5).map(({ s }) => {
-      const info = [
-        s.searched_items ? `искали: ${s.searched_items}` : null,
-        s.price_response ? `ответ/цена: ${s.price_response}` : null,
-        s.supplier_notes ? `заметка: ${s.supplier_notes}` : null,
-      ]
-        .filter(Boolean)
-        .join(" | ");
-      return `• ${s.company_name}${info ? ` — ${info}` : ""}`;
-    });
-
-    setAiAnswer(`Найдено поставщиков (${ranked.length}). Лучшие совпадения:\n` + lines.join("\n"));
   }
 
   async function handleCreateTask(e: React.FormEvent) {
@@ -489,14 +848,13 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       ? `${newTaskTitle.trim()} — ${newTaskNote.trim()}`
       : newTaskTitle.trim();
 
-    const { error } = await supabase.from("tasks").insert({
+    await supabase.from("tasks").insert({
       title: fullTitle,
       case_id: newTaskCaseId || selectedCaseId || null,
       deadline: newTaskDeadline || null,
       status: "В работе",
       created_by: initialUser.id,
     });
-    if (error) return alert("Ошибка создания задачи: " + error.message);
     setNewTaskTitle("");
     setNewTaskNote("");
     setNewTaskDeadline("");
@@ -517,6 +875,16 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     router.push("/login");
     router.refresh();
   }
+
+  const verifiedSuppliers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return suppliers.filter((s) => {
+      if (!q) return true;
+      return `${s.company_name || s.name || ""} ${s.searched_items || ""} ${s.price_response || ""} ${s.supplier_notes || ""} ${(s.excluded_items || []).join(" ")}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [suppliers, searchQuery]);
 
   const filteredCases = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -546,16 +914,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     });
   }, [activeCaseItems, itemStatusFilter, searchQuery]);
 
-  const filteredSuppliers = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return suppliers;
-    return suppliers.filter((s) =>
-      `${s.company_name || ""} ${s.searched_items || ""} ${s.price_response || ""} ${s.supplier_notes || ""} ${s.country || ""} ${s.city || ""} ${s.contact_person || ""}`
-        .toLowerCase()
-        .includes(q)
-    );
-  }, [suppliers, searchQuery]);
-
   const currentCaseFiles = useMemo(
     () => caseFiles.filter((f) => f.case_id === selectedCaseId),
     [caseFiles, selectedCaseId]
@@ -566,11 +924,11 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       <aside className="hidden md:flex md:w-64 md:flex-col bg-slate-900 text-white p-4 justify-between no-print shrink-0">
         <div className="space-y-5">
           <div className="border-b border-slate-800 pb-3">
-            <div className="text-lg font-bold tracking-tight">SupplyFlow</div>
+            <div className="text-lg font-bold tracking-tight">SupplyFlow AI</div>
             <div className="text-xs text-slate-400 mt-1">
               {profile?.full_name || initialUser.email} •{" "}
               <span className="text-emerald-400 font-semibold">
-                {profile?.role === "specialist" ? "Закупщик" : "Руководитель / Менеджер"}
+                {profile?.role === "specialist" ? "Закупщик" : "Менеджер"}
               </span>
             </div>
           </div>
@@ -587,6 +945,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
 
           <nav className="space-y-1.5">
             {[
+              { id: "ai_chats", label: "ИИ-Ассистент и Чаты", count: threads.length },
               { id: "cases", label: "Кейсы и товары", count: cases.length },
               { id: "suppliers", label: "База поставщиков", count: suppliers.length },
               { id: "tasks", label: "Задачи и пометки", count: tasks.filter((t) => t.status !== "Готово").length },
@@ -622,12 +981,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       </aside>
 
       <header className="md:hidden bg-slate-900 text-white px-4 py-3 flex items-center justify-between no-print sticky top-0 z-30">
-        <div>
-          <span className="font-bold text-base">SupplyFlow</span>
-          <span className="ml-2 text-[11px] bg-blue-800 px-2 py-0.5 rounded-full">
-            {cases.length} кейсов
-          </span>
-        </div>
+        <span className="font-bold text-base">SupplyFlow AI</span>
         <div className="flex items-center gap-2">
           <button
             onClick={() => {
@@ -636,7 +990,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
             }}
             className="px-3 py-1.5 bg-blue-600 text-white text-xs font-bold rounded-lg"
           >
-            + Создать кейс
+            + Кейс
           </button>
           <button onClick={handleLogout} className="text-xs text-slate-300 px-2 py-1">
             Выход
@@ -645,67 +999,393 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       </header>
 
       <main className="flex-1 p-3 sm:p-5 md:p-6 max-w-6xl w-full mx-auto space-y-4">
-        <div className="bg-white p-3 rounded-2xl border border-slate-200 flex flex-col sm:flex-row gap-2 no-print">
-          <input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={
-              section === "suppliers"
-                ? "Поиск поставщика по товару, цене, заметке или городу..."
-                : "Поиск по кейсам, покупателю, товарам или пометкам..."
-            }
-            className="flex-1 px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-900"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery("")}
-              className="px-3 py-2 text-xs font-semibold text-slate-600 bg-slate-100 rounded-xl"
-            >
-              Сбросить
-            </button>
-          )}
-        </div>
-
-        {section === "cases" && !selectedCaseId && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h1 className="text-lg sm:text-xl font-bold text-slate-900">
-                Заказы и кейсы
-              </h1>
-              <button
-                onClick={() => {
-                  setDraftItems([emptyDraftItem()]);
-                  setShowCreateCase(true);
-                }}
-                className="px-4 py-2 bg-blue-950 hover:bg-blue-900 text-white text-xs sm:text-sm font-bold rounded-xl"
-              >
-                + Создать кейс
-              </button>
-            </div>
-
-            {filteredCases.length === 0 ? (
-              <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center space-y-3">
-                <div className="text-sm font-semibold text-slate-700">
-                  Кейсов пока нет
+        {/* РАЗДЕЛ 1: ИИ-АССИСТЕНТ, ЧАТЫ ALIBABA, УМНЫЕ ФЛАЖКИ И СРАВНЕНИЕ ЦЕН */}
+        {section === "ai_chats" && (
+          <div className="space-y-4">
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h1 className="text-lg sm:text-xl font-bold text-slate-900">
+                    ИИ-Ассистент по чатам Alibaba
+                  </h1>
+                  <p className="text-xs text-slate-500">
+                    Скопируйте переписку из Alibaba и нажмите кнопку — ИИ сам определит поставщика, поставит красные/зелёные флажки товарам, привяжет к кейсу и подготовит ответ
+                  </p>
                 </div>
-                <p className="text-xs text-slate-500">
-                  Нажмите «Создать кейс», укажите покупателя и добавьте один или несколько товаров с фото.
-                </p>
                 <button
-                  onClick={() => setShowCreateCase(true)}
-                  className="px-4 py-2 bg-blue-950 text-white text-xs font-bold rounded-xl"
+                  onClick={handleOneClickPasteAndAnalyze}
+                  disabled={aiProcessing}
+                  className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow transition"
                 >
-                  + Создать первый кейс
+                  {aiProcessing ? "ИИ анализирует чат..." : "⚡ Вставить чат из буфера (1 клик)"}
                 </button>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-3">
+
+              {aiWarningBanner && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs font-bold text-amber-950">
+                  ⚠️ Память ИИ: {aiWarningBanner}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <textarea
+                  rows={3}
+                  value={pasteChatText}
+                  onChange={(e) => setPasteChatText(e.target.value)}
+                  placeholder="Или вставьте сюда текст переписки из Alibaba вручную (Ctrl+V)..."
+                  className="md:col-span-2 p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-900"
+                />
+                <div className="flex flex-col justify-between gap-2">
+                  <input
+                    value={pasteUserHint}
+                    onChange={(e) => setPasteUserHint(e.target.value)}
+                    placeholder="Пожелание ИИ (напр.: сбей цену, без доставки)..."
+                    className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                  />
+                  <button
+                    onClick={() => runAiChatAnalysis(pasteChatText, pasteUserHint)}
+                    disabled={aiProcessing || !pasteChatText.trim()}
+                    className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-bold rounded-xl"
+                  >
+                    {aiProcessing ? "Обрабатываем..." : "Разобрать текст с ИИ"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Сравнение цен по товару по кнопке */}
+            <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <span className="text-xs font-bold uppercase text-blue-950 shrink-0">
+                  Сравнение цен ИИ:
+                </span>
+                <input
+                  value={compareQuery}
+                  onChange={(e) => setCompareQuery(e.target.value)}
+                  placeholder="Введите товар (напр. NVIDIA H100 или алюминиевый профиль)..."
+                  className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm"
+                />
+                <button
+                  onClick={handleComparePrices}
+                  disabled={comparingPrices || !compareQuery.trim()}
+                  className="px-4 py-2 bg-blue-950 text-white text-xs font-bold rounded-xl shrink-0"
+                >
+                  {comparingPrices ? "Собираем таблицу..." : "Сравнить всех поставщиков"}
+                </button>
+              </div>
+
+              {compareResult && (
+                <div className="space-y-2 pt-2 border-t border-slate-100">
+                  <div className="text-xs bg-emerald-50 border border-emerald-200 p-3 rounded-xl text-emerald-950">
+                    <b>Вывод ИИ по «{compareResult.product_title}»:</b> {compareResult.recommendation}
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-700">
+                          <th className="p-2.5 border">Поставщик</th>
+                          <th className="p-2.5 border">Статус</th>
+                          <th className="p-2.5 border">Цена</th>
+                          <th className="p-2.5 border">MOQ</th>
+                          <th className="p-2.5 border">Срок</th>
+                          <th className="p-2.5 border">Комментарий</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(compareResult.rows || []).map((r: any, idx: number) => (
+                          <tr key={idx} className="bg-white">
+                            <td className="p-2.5 border font-bold">{r.supplier_name}</td>
+                            <td className="p-2.5 border">
+                              {r.status === "green"
+                                ? "🟢 Подтверждён"
+                                : r.status === "rejected"
+                                ? "⛔ Не торгует"
+                                : "🔴 Запрошено"}
+                            </td>
+                            <td className="p-2.5 border font-bold text-blue-900">{r.price}</td>
+                            <td className="p-2.5 border">{r.moq}</td>
+                            <td className="p-2.5 border">{r.lead_time}</td>
+                            <td className="p-2.5 border text-slate-600">{r.notes}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Список диалогов слева + рабочее окно чата справа */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase text-slate-500 px-1">
+                  Диалоги с поставщиками ({threads.length})
+                </div>
+                {threads.length === 0 ? (
+                  <div className="bg-white p-5 rounded-2xl border border-slate-200 text-xs text-slate-500">
+                    Чатов пока нет. Скопируйте первый диалог из Alibaba и нажмите «Вставить чат из буфера».
+                  </div>
+                ) : (
+                  threads.map((t) => {
+                    const flagsForSup = productFlags.filter(
+                      (f) => f.supplier_id === t.supplier_id
+                    );
+                    const isSelected = t.id === selectedThreadId;
+                    const sup = t.suppliers;
+
+                    return (
+                      <div
+                        key={t.id}
+                        onClick={() => setSelectedThreadId(t.id)}
+                        className={`p-3.5 rounded-2xl border cursor-pointer transition space-y-2 ${
+                          isSelected
+                            ? "bg-blue-950 text-white border-blue-950 shadow"
+                            : "bg-white text-slate-900 border-slate-200 hover:border-blue-900"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="font-bold text-sm truncate">
+                            {sup?.company_name || sup?.name || t.title}
+                          </div>
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                              sup?.is_verified
+                                ? "bg-emerald-500/20 text-emerald-400"
+                                : "bg-red-500/20 text-red-400"
+                            }`}
+                          >
+                            {sup?.is_verified ? "В базе" : "Черновик"}
+                          </span>
+                        </div>
+
+                        {/* Умные флажки товаров */}
+                        <div className="flex flex-wrap gap-1.5">
+                          {flagsForSup.map((f) => (
+                            <span
+                              key={f.id}
+                              className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg ${
+                                f.flag_status === "green"
+                                  ? "bg-emerald-100 text-emerald-900"
+                                  : f.flag_status === "rejected"
+                                  ? "bg-slate-200 text-slate-600 line-through"
+                                  : "bg-red-100 text-red-900"
+                              }`}
+                            >
+                              {f.flag_status === "green"
+                                ? "🟢"
+                                : f.flag_status === "rejected"
+                                ? "⛔"
+                                : "🔴"}{" "}
+                              {f.product_name}
+                              {f.offered_price ? ` (${f.offered_price} ${f.currency})` : ""}
+                            </span>
+                          ))}
+                        </div>
+
+                        {t.last_summary && (
+                          <div
+                            className={`text-xs line-clamp-2 ${
+                              isSelected ? "text-slate-300" : "text-slate-500"
+                            }`}
+                          >
+                            {t.last_summary}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Правая колонка: детали чата, флажки, перевод, генератор и пересборка ответа */}
+              <div className="lg:col-span-2">
+                {!activeThread ? (
+                  <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center text-xs text-slate-500">
+                    Выберите диалог с поставщиком слева или вставьте новую переписку сверху.
+                  </div>
+                ) : (
+                  <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4">
+                    <div className="border-b border-slate-100 pb-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                            {activeThread.suppliers?.company_name ||
+                              activeThread.suppliers?.name}
+                          </h2>
+                          <div className="text-xs text-slate-500">
+                            Язык чата: <b>{activeThread.supplier_language === "zh" ? "Китайский" : "Английский"}</b> • Статус:{" "}
+                            <b>
+                              {activeThread.suppliers?.is_verified
+                                ? "Подтверждён в базе"
+                                : "Черновик (ожидаем подтверждения товаров)"}
+                            </b>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Флажки товаров и привязка к кейсам */}
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {productFlags
+                          .filter((f) => f.supplier_id === activeThread.supplier_id)
+                          .map((f) => (
+                            <div
+                              key={f.id}
+                              className={`text-xs px-2.5 py-1 rounded-xl border ${
+                                f.flag_status === "green"
+                                  ? "bg-emerald-50 border-emerald-200 text-emerald-950"
+                                  : f.flag_status === "rejected"
+                                  ? "bg-slate-100 border-slate-200 text-slate-500 line-through"
+                                  : "bg-red-50 border-red-200 text-red-950"
+                              }`}
+                            >
+                              <b>
+                                {f.flag_status === "green"
+                                  ? "🟢 Подтверждён:"
+                                  : f.flag_status === "rejected"
+                                  ? "⛔ Не торгует:"
+                                  : "🔴 Запрошено:"}
+                              </b>{" "}
+                              {f.product_name}
+                              {f.cases ? ` → Кейс #${f.cases.case_code}` : ""}
+                              {f.offered_price ? ` • ${f.offered_price} ${f.currency}` : ""}
+                            </div>
+                          ))}
+                      </div>
+
+                      {/* Память об отказах поставщика */}
+                      {Array.isArray(activeThread.suppliers?.excluded_items) &&
+                        activeThread.suppliers.excluded_items.length > 0 && (
+                          <div className="text-xs bg-slate-100 text-slate-700 px-3 py-2 rounded-xl">
+                            <b>Память ИИ (не переспрашивать):</b> поставщик уже сообщил, что не торгует:{" "}
+                            {activeThread.suppliers.excluded_items.join(", ")}.
+                          </div>
+                        )}
+                    </div>
+
+                    {/* Лента сообщений */}
+                    <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
+                      {activeThreadMessages.map((m) => (
+                        <div
+                          key={m.id}
+                          className={`p-3 rounded-2xl text-xs sm:text-sm space-y-1.5 ${
+                            m.sender === "me"
+                              ? "bg-blue-50 border border-blue-200 ml-6"
+                              : "bg-slate-50 border border-slate-200 mr-6"
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold uppercase text-slate-400">
+                            {m.sender === "me" ? "Вы (отправлено)" : "Переписка / Поставщик"}
+                          </div>
+                          <div className="whitespace-pre-wrap text-slate-800">
+                            {m.original_text}
+                          </div>
+                          {m.russian_translation && (
+                            <div className="text-xs bg-white p-2 rounded-xl border border-slate-100 text-slate-700">
+                              <b>Суть / перевод на русский:</b> {m.russian_translation}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Блок предлагаемого ответа + диалог с ИИ ("сбить цену" и т.д.) */}
+                    {latestMessageWithDraft && (
+                      <div className="bg-emerald-50/70 border border-emerald-200 p-4 rounded-2xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold uppercase text-emerald-950">
+                            Предлагаемый ответ от ИИ (на языке поставщика)
+                          </span>
+                          {latestMessageWithDraft.is_reply_confirmed && (
+                            <span className="text-[11px] font-bold text-emerald-700">
+                              ✓ Подтверждено и скопировано
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="p-3 bg-white border border-emerald-200 rounded-xl text-xs sm:text-sm font-medium text-slate-900 whitespace-pre-wrap">
+                          {latestMessageWithDraft.suggested_reply}
+                        </div>
+
+                        {latestMessageWithDraft.suggested_reply_ru && (
+                          <div className="text-xs text-slate-700">
+                            <b>Перевод вашего ответа на русский:</b>{" "}
+                            {latestMessageWithDraft.suggested_reply_ru}
+                          </div>
+                        )}
+
+                        {/* Живая команда для ИИ */}
+                        <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                          <input
+                            value={refineInstruction}
+                            onChange={(e) => setRefineInstruction(e.target.value)}
+                            placeholder="Команда ИИ: например «сбей цену на 10%», «убери вопрос про доставку»..."
+                            className="flex-1 px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs"
+                          />
+                          <button
+                            onClick={handleRefineDraftReply}
+                            disabled={refiningReply || !refineInstruction.trim()}
+                            className="px-3.5 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl shrink-0"
+                          >
+                            {refiningReply ? "Переписываем..." : "Пересобрать ответ"}
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3 pt-1">
+                          <button
+                            onClick={() => handleConfirmAndCopyReply(latestMessageWithDraft)}
+                            className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow"
+                          >
+                            ✓ Подтвердить и скопировать ответ
+                          </button>
+                          {copiedToast && (
+                            <span className="text-xs font-bold text-emerald-800">
+                              {copiedToast}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* РАЗДЕЛ 2: КЕЙСЫ И ТОВАРЫ */}
+        {section === "cases" && (
+          <div className="space-y-4">
+            <div className="bg-white p-3 rounded-2xl border border-slate-200 flex gap-2">
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Поиск по кейсам, покупателю, товарам..."
+                className="flex-1 px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm"
+              />
+            </div>
+
+            {!selectedCaseId ? (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h1 className="text-lg sm:text-xl font-bold text-slate-900">
+                    Заказы и кейсы
+                  </h1>
+                  <button
+                    onClick={() => {
+                      setDraftItems([emptyDraftItem()]);
+                      setShowCreateCase(true);
+                    }}
+                    className="px-4 py-2 bg-blue-950 text-white text-xs sm:text-sm font-bold rounded-xl"
+                  >
+                    + Создать кейс
+                  </button>
+                </div>
+
                 {filteredCases.map((c) => {
                   const itemsForCase = allItems.filter((it) => it.case_id === c.id);
-                  const doneItemsCount = itemsForCase.filter(
-                    (it) => it.work_status === "Есть цена" || it.work_status === "Готово"
-                  ).length;
-
+                  const linkedSuppliers = productFlags.filter(
+                    (f) => f.case_id === c.id && f.flag_status === "green"
+                  );
                   return (
                     <div
                       key={c.id}
@@ -713,581 +1393,208 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                         setSelectedCaseId(c.id);
                         setSelectedItemId(null);
                       }}
-                      className="bg-white p-4 rounded-2xl border border-slate-200 hover:border-blue-900 cursor-pointer transition space-y-2.5"
+                      className="bg-white p-4 rounded-2xl border border-slate-200 hover:border-blue-900 cursor-pointer space-y-2"
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap justify-between gap-2">
                         <div>
                           <div className="text-xs font-bold text-blue-900">
                             КЕЙС #{c.case_code} • Покупатель: {c.client_name}
                           </div>
-                          <div className="text-base sm:text-lg font-bold text-slate-900 mt-0.5">
-                            {c.title}
-                          </div>
+                          <div className="text-base font-bold text-slate-900">{c.title}</div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
-                            Приоритет: {c.priority || "Средний"}
-                          </span>
-                          <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-blue-50 text-blue-900">
-                            {c.status || "В работе"}
-                          </span>
-                        </div>
-                      </div>
-
-                      {itemsForCase.length > 0 && (
-                        <div className="flex items-center gap-2 overflow-x-auto py-1">
-                          {itemsForCase.map((it) => (
-                            <div
-                              key={it.id}
-                              className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 shrink-0"
-                            >
-                              {it.photo_url ? (
-                                <img
-                                  src={it.photo_url}
-                                  alt={it.name}
-                                  className="w-8 h-8 rounded-lg object-cover bg-slate-200"
-                                />
-                              ) : (
-                                <div className="w-8 h-8 rounded-lg bg-slate-200 flex items-center justify-center text-[10px] text-slate-500">
-                                  Фото
-                                </div>
-                              )}
-                              <div className="text-xs">
-                                <div className="font-semibold text-slate-800 max-w-[150px] truncate">
-                                  {it.name}
-                                </div>
-                                <div className="text-[11px] text-slate-500">
-                                  {it.quantity || 1} шт • {it.target_price ? `${it.target_price} ${it.currency || "USD"}` : "цена не указана"} •{" "}
-                                  <span className="font-semibold text-blue-900">
-                                    {it.work_status || "Не приступал"}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {c.description && (
-                        <p className="text-xs text-slate-600 line-clamp-2">{c.description}</p>
-                      )}
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-1 border-t border-slate-100">
-                        <span>
-                          Товаров в кейсе: <b>{itemsForCase.length}</b> (с ценой/готово: <b>{doneItemsCount}</b>)
+                        <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-blue-50 text-blue-900 h-fit">
+                          {c.status || "В работе"}
                         </span>
-                        <span>Срок: <b>{c.deadline || "не указан"}</b></span>
                       </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {itemsForCase.map((it) => (
+                          <span
+                            key={it.id}
+                            className="text-xs bg-slate-100 px-2.5 py-1 rounded-lg font-medium"
+                          >
+                            {it.name} ({it.quantity || 1} шт)
+                          </span>
+                        ))}
+                      </div>
+
+                      {linkedSuppliers.length > 0 && (
+                        <div className="text-xs text-emerald-800 font-semibold">
+                          🟢 ИИ привязал предложения: {linkedSuppliers.length}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
+            ) : !activeItem ? (
+              <div className="space-y-4">
+                <div className="flex justify-between items-center">
+                  <button
+                    onClick={() => setSelectedCaseId(null)}
+                    className="text-xs sm:text-sm font-bold text-blue-900"
+                  >
+                    ← Все кейсы
+                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => setAddItemOpen(true)}
+                      className="px-3.5 py-2 bg-blue-950 text-white text-xs font-bold rounded-xl"
+                    >
+                      + Добавить товар
+                    </button>
+                    <button
+                      onClick={() => setEditCaseOpen(!editCaseOpen)}
+                      className="px-3.5 py-2 bg-white border text-xs font-bold rounded-xl"
+                    >
+                      Изменить кейс
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
+                  <div className="text-xs font-bold text-blue-900">
+                    КЕЙС #{activeCase.case_code} • Покупатель: {activeCase.client_name}
+                  </div>
+                  <h1 className="text-xl font-bold">{activeCase.title}</h1>
+                  {activeCase.description && (
+                    <p className="text-xs text-slate-600">{activeCase.description}</p>
+                  )}
+
+                  {editCaseOpen && (
+                    <form onSubmit={handleSaveCaseEdits} className="space-y-3 pt-3 border-t text-xs">
+                      <input
+                        value={editCaseForm.title}
+                        onChange={(e) => setEditCaseForm({ ...editCaseForm, title: e.target.value })}
+                        className="w-full p-2 border rounded-xl"
+                      />
+                      <textarea
+                        rows={2}
+                        value={editCaseForm.manager_notes}
+                        onChange={(e) =>
+                          setEditCaseForm({ ...editCaseForm, manager_notes: e.target.value })
+                        }
+                        placeholder="Пометки по кейсу"
+                        className="w-full p-2 border rounded-xl"
+                      />
+                      <button className="px-4 py-2 bg-blue-950 text-white font-bold rounded-xl">
+                        Сохранить
+                      </button>
+                    </form>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {filteredCaseItems.map((item) => {
+                    const matchedFlags = productFlags.filter(
+                      (f) => f.case_item_id === item.id && f.flag_status === "green"
+                    );
+                    return (
+                      <div
+                        key={item.id}
+                        className="bg-white p-4 rounded-2xl border border-slate-200 space-y-2"
+                      >
+                        <div className="font-bold text-base">{item.name}</div>
+                        <div className="text-xs text-blue-900 font-semibold">
+                          {item.quantity || 1} шт • Цель: {item.target_price || "—"} {item.currency}
+                        </div>
+                        {matchedFlags.length > 0 && (
+                          <div className="bg-emerald-50 border border-emerald-200 p-2 rounded-xl text-xs space-y-1">
+                            <div className="font-bold text-emerald-900">
+                              Предложения поставщиков из чатов:
+                            </div>
+                            {matchedFlags.map((mf) => {
+                              const sup = suppliers.find((s) => s.id === mf.supplier_id);
+                              return (
+                                <div key={mf.id}>
+                                  • <b>{sup?.company_name || sup?.name}</b>:{" "}
+                                  {mf.offered_price
+                                    ? `${mf.offered_price} ${mf.currency}`
+                                    : "подтверждён"}{" "}
+                                  {mf.notes ? `(${mf.notes})` : ""}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <div className="flex justify-between pt-2 border-t">
+                          <select
+                            value={item.work_status || "Не приступал"}
+                            onChange={(e) => handleQuickItemStatus(item.id, e.target.value)}
+                            className="text-xs border rounded-lg px-2 py-1"
+                          >
+                            {ITEM_STATUSES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            onClick={() => setSelectedItemId(item.id)}
+                            className="text-xs font-bold text-blue-900"
+                          >
+                            Заметки →
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={handleSaveItemDetails}
+                className="bg-white p-5 rounded-2xl border space-y-3 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() => setSelectedItemId(null)}
+                  className="font-bold text-blue-900"
+                >
+                  ← Назад к кейсу
+                </button>
+                <input
+                  value={itemEditForm.name}
+                  onChange={(e) => setItemEditForm({ ...itemEditForm, name: e.target.value })}
+                  className="w-full p-2.5 border rounded-xl font-bold text-sm"
+                />
+                <textarea
+                  rows={3}
+                  value={itemEditForm.quotes_notes}
+                  onChange={(e) =>
+                    setItemEditForm({ ...itemEditForm, quotes_notes: e.target.value })
+                  }
+                  placeholder="Цены и предложения"
+                  className="w-full p-2.5 border rounded-xl"
+                />
+                <textarea
+                  rows={3}
+                  value={itemEditForm.supplier_notes}
+                  onChange={(e) =>
+                    setItemEditForm({ ...itemEditForm, supplier_notes: e.target.value })
+                  }
+                  placeholder="Поставщики и контакты"
+                  className="w-full p-2.5 border rounded-xl"
+                />
+                <button className="px-4 py-2.5 bg-blue-950 text-white font-bold rounded-xl">
+                  Сохранить
+                </button>
+                {itemSavedToast && <span className="ml-2 text-emerald-700 font-bold">{itemSavedToast}</span>}
+              </form>
             )}
           </div>
         )}
 
-        {section === "cases" && activeCase && !activeItem && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 no-print">
-              <button
-                onClick={() => {
-                  setSelectedCaseId(null);
-                  setSelectedItemId(null);
-                }}
-                className="text-xs sm:text-sm font-bold text-blue-900 hover:underline"
-              >
-                ← Все кейсы
-              </button>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  onClick={() => setAddItemOpen(true)}
-                  className="px-3.5 py-2 bg-blue-950 text-white text-xs font-bold rounded-xl"
-                >
-                  + Добавить товар в кейс
-                </button>
-                <button
-                  onClick={() => setEditCaseOpen(!editCaseOpen)}
-                  className="px-3.5 py-2 bg-white border border-slate-300 text-slate-800 text-xs font-bold rounded-xl"
-                >
-                  {editCaseOpen ? "Закрыть правку кейса" : "Изменить кейс / пометки"}
-                </button>
-              </div>
-            </div>
-
-            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-3">
-              <div className="flex flex-wrap justify-between items-start gap-2">
-                <div>
-                  <div className="text-xs font-bold text-blue-900">
-                    КЕЙС #{activeCase.case_code} • Покупатель: {activeCase.client_name}
-                  </div>
-                  <h1 className="text-xl font-bold text-slate-900 mt-0.5">
-                    {activeCase.title}
-                  </h1>
-                </div>
-                <div className="flex flex-wrap gap-2 text-xs">
-                  <span className="px-3 py-1 rounded-full bg-amber-50 text-amber-900 font-semibold border border-amber-200">
-                    Приоритет: {activeCase.priority || "Средний"}
-                  </span>
-                  <span className="px-3 py-1 rounded-full bg-blue-50 text-blue-900 font-semibold">
-                    Статус: {activeCase.status || "В работе"}
-                  </span>
-                  <span className="px-3 py-1 rounded-full bg-slate-100 text-slate-700 font-semibold">
-                    Срок: {activeCase.deadline || "не указан"}
-                  </span>
-                </div>
-              </div>
-
-              {activeCase.description && (
-                <div className="bg-slate-50 p-3 rounded-xl text-xs sm:text-sm text-slate-700 whitespace-pre-wrap">
-                  <div className="text-[11px] font-bold uppercase text-slate-400 mb-1">
-                    Описание кейса от покупателя / руководителя
-                  </div>
-                  {activeCase.description}
-                </div>
-              )}
-
-              {activeCase.manager_notes && (
-                <div className="bg-emerald-50/70 border border-emerald-200 p-3 rounded-xl text-xs sm:text-sm text-slate-800 whitespace-pre-wrap">
-                  <div className="text-[11px] font-bold uppercase text-emerald-800 mb-1">
-                    Ваши общие пометки и правки по кейсу
-                  </div>
-                  {activeCase.manager_notes}
-                </div>
-              )}
-
-              <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 no-print">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-500">
-                    Файлы и таблицы кейса:
-                  </span>
-                  {currentCaseFiles.length === 0 ? (
-                    <span className="text-xs text-slate-400">пока не прикреплены</span>
-                  ) : (
-                    currentCaseFiles.map((f) => (
-                      <button
-                        key={f.id}
-                        onClick={async () => {
-                          const { data } = await supabase.storage
-                            .from("supplyflow-files")
-                            .createSignedUrl(f.storage_path, 120);
-                          if (data?.signedUrl) window.open(data.signedUrl, "_blank");
-                        }}
-                        className="text-xs bg-slate-100 hover:bg-slate-200 text-blue-950 font-semibold px-2.5 py-1 rounded-lg"
-                      >
-                        {f.original_filename}
-                      </button>
-                    ))
-                  )}
-                </div>
-
-                <label className="cursor-pointer px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-xl">
-                  + Прикрепить файл / таблицу
-                  <input type="file" onChange={handleAttachCaseFile} className="hidden" />
-                </label>
-              </div>
-
-              {editCaseOpen && (
-                <form
-                  onSubmit={handleSaveCaseEdits}
-                  className="pt-3 border-t border-slate-200 space-y-3 bg-slate-50 p-4 rounded-xl"
-                >
-                  <div className="text-xs font-bold uppercase text-slate-700">
-                    Редактирование кейса
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <label className="block font-semibold mb-1">Название кейса</label>
-                      <input
-                        value={editCaseForm.title}
-                        onChange={(e) => setEditCaseForm({ ...editCaseForm, title: e.target.value })}
-                        className="w-full p-2.5 bg-white border rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-semibold mb-1">Имя покупателя</label>
-                      <input
-                        value={editCaseForm.client_name}
-                        onChange={(e) => setEditCaseForm({ ...editCaseForm, client_name: e.target.value })}
-                        className="w-full p-2.5 bg-white border rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-semibold mb-1">Статус кейса</label>
-                      <select
-                        value={editCaseForm.status}
-                        onChange={(e) => setEditCaseForm({ ...editCaseForm, status: e.target.value })}
-                        className="w-full p-2.5 bg-white border rounded-xl"
-                      >
-                        {CASE_STATUSES.map((st) => (
-                          <option key={st} value={st}>
-                            {st}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block font-semibold mb-1">Приоритет</label>
-                      <select
-                        value={editCaseForm.priority}
-                        onChange={(e) => setEditCaseForm({ ...editCaseForm, priority: e.target.value })}
-                        className="w-full p-2.5 bg-white border rounded-xl"
-                      >
-                        <option>Низкий</option>
-                        <option>Средний</option>
-                        <option>Высокий</option>
-                        <option>Срочный</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block font-semibold mb-1">Сроки</label>
-                      <input
-                        type="date"
-                        value={editCaseForm.deadline}
-                        onChange={(e) => setEditCaseForm({ ...editCaseForm, deadline: e.target.value })}
-                        className="w-full p-2.5 bg-white border rounded-xl"
-                      />
-                    </div>
-                  </div>
-                  <div className="text-xs">
-                    <label className="block font-semibold mb-1">Дополнительное описание кейса</label>
-                    <textarea
-                      rows={2}
-                      value={editCaseForm.description}
-                      onChange={(e) => setEditCaseForm({ ...editCaseForm, description: e.target.value })}
-                      className="w-full p-2.5 bg-white border rounded-xl"
-                    />
-                  </div>
-                  <div className="text-xs">
-                    <label className="block font-semibold mb-1">
-                      Ваши пометки и правки по кейсу (сохраняются в базу)
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={editCaseForm.manager_notes}
-                      onChange={(e) => setEditCaseForm({ ...editCaseForm, manager_notes: e.target.value })}
-                      placeholder="Например: по платам уточнить ревизию, камеры нужны с ночной подсветкой..."
-                      className="w-full p-2.5 bg-white border rounded-xl"
-                    />
-                  </div>
-                  <button className="px-4 py-2.5 bg-blue-950 text-white text-xs font-bold rounded-xl">
-                    Сохранить изменения кейса
-                  </button>
-                </form>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-slate-900">
-                Товары в кейсе ({filteredCaseItems.length}) — нажмите на товар, чтобы открыть заметки
-              </h2>
-              <div className="flex flex-wrap gap-1.5">
-                {["ALL", ...ITEM_STATUSES].map((st) => (
-                  <button
-                    key={st}
-                    onClick={() => setItemStatusFilter(st)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
-                      itemStatusFilter === st
-                        ? "bg-blue-950 text-white"
-                        : "bg-white text-slate-600 border border-slate-200"
-                    }`}
-                  >
-                    {st === "ALL" ? "Все товары" : st}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {filteredCaseItems.map((item, idx) => (
-                <div
-                  key={item.id}
-                  className="bg-white p-4 rounded-2xl border border-slate-200 hover:border-blue-900 transition flex flex-col justify-between gap-3"
-                >
-                  <div
-                    onClick={() => setSelectedItemId(item.id)}
-                    className="flex gap-3.5 cursor-pointer"
-                  >
-                    {item.photo_url ? (
-                      <img
-                        src={item.photo_url}
-                        alt={item.name}
-                        className="w-20 h-20 rounded-xl object-cover bg-slate-100 shrink-0 border border-slate-200"
-                      />
-                    ) : (
-                      <div className="w-20 h-20 rounded-xl bg-slate-100 flex items-center justify-center text-xs text-slate-400 shrink-0 border border-slate-200">
-                        Нет фото
-                      </div>
-                    )}
-
-                    <div className="flex-1 min-w-0">
-                      <div className="text-[11px] font-bold text-slate-400">
-                        ТОВАР #{idx + 1}
-                      </div>
-                      <div className="text-base font-bold text-slate-900 truncate">
-                        {item.name}
-                      </div>
-                      <div className="text-xs font-bold text-blue-900 mt-0.5">
-                        Кол-во: {item.quantity || 1} шт • Цена:{" "}
-                        {item.target_price
-                          ? `${item.target_price} ${item.currency || "USD"}`
-                          : "не указана"}
-                      </div>
-                      {item.description && (
-                        <p className="text-xs text-slate-600 mt-1 line-clamp-2">
-                          {item.description}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  {(item.supplier_notes || item.quotes_notes || item.chat_notes) && (
-                    <div
-                      onClick={() => setSelectedItemId(item.id)}
-                      className="bg-slate-50 p-2.5 rounded-xl text-xs text-slate-700 space-y-1 cursor-pointer border border-slate-100"
-                    >
-                      {item.quotes_notes && (
-                        <div>
-                          <b className="text-slate-900">Цены / предложения:</b> {item.quotes_notes}
-                        </div>
-                      )}
-                      {item.supplier_notes && (
-                        <div>
-                          <b className="text-slate-900">Кому писал / поставщики:</b> {item.supplier_notes}
-                        </div>
-                      )}
-                      {item.chat_notes && (
-                        <div>
-                          <b className="text-slate-900">Общение:</b> {item.chat_notes}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
-                    <select
-                      value={item.work_status || "Не приступал"}
-                      onChange={(e) => handleQuickItemStatus(item.id, e.target.value)}
-                      className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
-                    >
-                      {ITEM_STATUSES.map((st) => (
-                        <option key={st} value={st}>
-                          {st}
-                        </option>
-                      ))}
-                    </select>
-
-                    <button
-                      onClick={() => setSelectedItemId(item.id)}
-                      className="px-3 py-1.5 bg-blue-950 hover:bg-blue-900 text-white text-xs font-bold rounded-xl"
-                    >
-                      Открыть товар и заметки →
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {section === "cases" && activeCase && activeItem && (
-          <div className="space-y-4">
-            <button
-              onClick={() => setSelectedItemId(null)}
-              className="text-xs sm:text-sm font-bold text-blue-900 hover:underline"
-            >
-              ← Назад к товарам кейса «{activeCase.title}»
-            </button>
-
-            <form
-              onSubmit={handleSaveItemDetails}
-              className="bg-white p-4 sm:p-6 rounded-2xl border border-slate-200 space-y-4"
-            >
-              <div className="flex flex-col sm:flex-row gap-4 items-start border-b border-slate-100 pb-4">
-                {itemEditForm.photo_url ? (
-                  <img
-                    src={itemEditForm.photo_url}
-                    alt={itemEditForm.name}
-                    className="w-24 h-24 rounded-2xl object-cover border border-slate-200 shrink-0"
-                  />
-                ) : (
-                  <div className="w-24 h-24 rounded-2xl bg-slate-100 flex items-center justify-center text-xs text-slate-400 shrink-0">
-                    Нет фото
-                  </div>
-                )}
-
-                <div className="flex-1 space-y-2 w-full">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-bold uppercase text-blue-900">
-                      Карточка товара • Кейс #{activeCase.case_code}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <label className="text-xs font-semibold text-slate-600">
-                        Пометка по товару:
-                      </label>
-                      <select
-                        value={itemEditForm.work_status}
-                        onChange={(e) =>
-                          setItemEditForm({ ...itemEditForm, work_status: e.target.value })
-                        }
-                        className="px-3 py-1.5 bg-blue-50 border border-blue-200 rounded-xl text-xs font-bold text-blue-950"
-                      >
-                        {ITEM_STATUSES.map((st) => (
-                          <option key={st} value={st}>
-                            {st}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  <input
-                    required
-                    value={itemEditForm.name}
-                    onChange={(e) => setItemEditForm({ ...itemEditForm, name: e.target.value })}
-                    placeholder="Название товара"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-base font-bold"
-                  />
-
-                  <div className="grid grid-cols-3 gap-2 text-xs">
-                    <div>
-                      <label className="block text-slate-500 mb-0.5">Количество</label>
-                      <input
-                        type="number"
-                        value={itemEditForm.quantity}
-                        onChange={(e) => setItemEditForm({ ...itemEditForm, quantity: e.target.value })}
-                        className="w-full px-2.5 py-1.5 border rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-500 mb-0.5">Цена (ориентир/оффер)</label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={itemEditForm.target_price}
-                        onChange={(e) =>
-                          setItemEditForm({ ...itemEditForm, target_price: e.target.value })
-                        }
-                        className="w-full px-2.5 py-1.5 border rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-500 mb-0.5">Валюта</label>
-                      <select
-                        value={itemEditForm.currency}
-                        onChange={(e) => setItemEditForm({ ...itemEditForm, currency: e.target.value })}
-                        className="w-full px-2.5 py-1.5 border rounded-xl bg-white"
-                      >
-                        <option>USD</option>
-                        <option>CNY</option>
-                        <option>EUR</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 pt-1">
-                    <label className="cursor-pointer px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-xs font-semibold rounded-xl">
-                      Заменить / загрузить фото товара
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          if (!file) return;
-                          const url = await uploadPhotoToStorage(file, "items");
-                          if (url) setItemEditForm((prev) => ({ ...prev, photo_url: url }));
-                        }}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-3 text-xs sm:text-sm">
-                <div>
-                  <label className="block font-bold text-slate-800 mb-1">
-                    Описание и требования к товару
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={itemEditForm.description}
-                    onChange={(e) => setItemEditForm({ ...itemEditForm, description: e.target.value })}
-                    placeholder="Характеристики, размеры, ревизия, упаковка..."
-                    className="w-full p-3 border border-slate-300 rounded-xl"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-800 mb-1">
-                    Кому я написал по этому товару (поставщики, ссылки, контакты)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={itemEditForm.supplier_notes}
-                    onChange={(e) =>
-                      setItemEditForm({ ...itemEditForm, supplier_notes: e.target.value })
-                    }
-                    placeholder="Например: написал в Shenzhen Star Electronics (Alibaba), запросил прайс на 100 шт..."
-                    className="w-full p-3 border border-slate-300 rounded-xl"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-800 mb-1">
-                    Кто сколько предложил (цены, MOQ, доставка, сроки)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={itemEditForm.quotes_notes}
-                    onChange={(e) =>
-                      setItemEditForm({ ...itemEditForm, quotes_notes: e.target.value })
-                    }
-                    placeholder="Например: Поставщик 1 — $4.20/шт FOB, MOQ 50; Поставщик 2 — 28 CNY/шт..."
-                    className="w-full p-3 border border-slate-300 rounded-xl"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-800 mb-1">
-                    Процесс общения и детали переговоров
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={itemEditForm.chat_notes}
-                    onChange={(e) => setItemEditForm({ ...itemEditForm, chat_notes: e.target.value })}
-                    placeholder="Что ответили, какие вопросы остались, что уточнить завтра..."
-                    className="w-full p-3 border border-slate-300 rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                <button
-                  type="submit"
-                  disabled={savingItem}
-                  className="px-5 py-2.5 bg-blue-950 hover:bg-blue-900 text-white text-sm font-bold rounded-xl"
-                >
-                  {savingItem ? "Сохранение..." : "Сохранить все пометки по товару"}
-                </button>
-                {itemSavedToast && (
-                  <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-xl">
-                    {itemSavedToast}
-                  </span>
-                )}
-              </div>
-            </form>
-          </div>
-        )}
-
+        {/* РАЗДЕЛ 3: БАЗА ПОСТАВЩИКОВ */}
         {section === "suppliers" && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h1 className="text-lg sm:text-xl font-bold text-slate-900">
-                  База поставщиков ({filteredSuppliers.length})
+                  База поставщиков ({verifiedSuppliers.length})
                 </h1>
                 <p className="text-xs text-slate-500">
-                  Все внесённые поставщики с пометками, что искали и какие цены предложили
+                  Зелёные флажки — подтверждённые товары; красные — ждём ответ; серые — поставщик этим не торгует
                 </p>
               </div>
               <button
@@ -1310,151 +1617,115 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
                   });
                   setSupplierModalOpen(true);
                 }}
-                className="px-4 py-2 bg-blue-950 text-white text-xs sm:text-sm font-bold rounded-xl"
+                className="px-4 py-2 bg-blue-950 text-white text-xs font-bold rounded-xl"
               >
-                + Добавить поставщика
+                + Добавить поставщика вручную
               </button>
             </div>
 
-            <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-2.5">
-              <div className="text-xs font-bold uppercase text-blue-950">
-                Умный подбор по внесённым поставщикам
-              </div>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  value={aiQuery}
-                  onChange={(e) => setAiQuery(e.target.value)}
-                  placeholder="Напишите что ищете, например: платы, камеры, цена, склад..."
-                  className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm"
-                />
-                <button
-                  onClick={runSmartSupplierSearch}
-                  className="px-4 py-2 bg-slate-900 text-white text-xs font-bold rounded-xl"
-                >
-                  Подобрать из базы
-                </button>
-              </div>
-              {aiAnswer && (
-                <pre className="text-xs bg-slate-50 border border-slate-200 p-3 rounded-xl whitespace-pre-wrap font-sans text-slate-800">
-                  {aiAnswer}
-                </pre>
-              )}
-            </div>
-
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {filteredSuppliers.map((s) => (
-                <div
-                  key={s.id}
-                  className="bg-white p-4 rounded-2xl border border-slate-200 space-y-2"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="font-bold text-base text-slate-900">
-                        {s.company_name}
+              {verifiedSuppliers.map((s) => {
+                const flags = productFlags.filter((f) => f.supplier_id === s.id);
+                return (
+                  <div
+                    key={s.id}
+                    className="bg-white p-4 rounded-2xl border border-slate-200 space-y-2"
+                  >
+                    <div className="flex justify-between items-start gap-2">
+                      <div>
+                        <div className="font-bold text-base text-slate-900">
+                          {s.company_name || s.name}
+                        </div>
+                        <div className="text-xs text-slate-500">
+                          {s.is_verified
+                            ? "✅ Подтверждён в базе"
+                            : "⏳ Черновик (пока без подтверждённых товаров)"}
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-500">
-                        {[s.country, s.city, s.contact_person].filter(Boolean).join(" • ") || "Контакты не указаны"}
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => {
-                        setEditingSupplierId(s.id);
-                        setSupplierForm({
-                          company_name: s.company_name || "",
-                          country: s.country || "Китай",
-                          city: s.city || "",
-                          contact_person: s.contact_person || "",
-                          email: s.email || "",
-                          wechat: s.wechat || "",
-                          whatsapp: s.whatsapp || "",
-                          alibaba_url: s.alibaba_url || "",
-                          url_1688: s.url_1688 || "",
-                          searched_items: s.searched_items || "",
-                          price_response: s.price_response || "",
-                          supplier_notes: s.supplier_notes || "",
-                          verification_status: s.verification_status || "В работе",
-                        });
-                        setSupplierModalOpen(true);
-                      }}
-                      className="text-xs font-bold text-blue-900 hover:underline shrink-0"
-                    >
-                      Изменить
-                    </button>
-                  </div>
-
-                  {s.searched_items && (
-                    <div className="text-xs bg-slate-50 p-2.5 rounded-xl">
-                      <span className="font-bold text-slate-700">Что искали у поставщика: </span>
-                      <span className="text-slate-800">{s.searched_items}</span>
-                    </div>
-                  )}
-
-                  {s.price_response && (
-                    <div className="text-xs bg-blue-50/70 p-2.5 rounded-xl">
-                      <span className="font-bold text-blue-950">Ответ и цена: </span>
-                      <span className="text-slate-900">{s.price_response}</span>
-                    </div>
-                  )}
-
-                  {s.supplier_notes && (
-                    <div className="text-xs text-slate-600">
-                      <b>Пометки:</b> {s.supplier_notes}
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap gap-3 text-xs pt-1 text-slate-500">
-                    {s.wechat && <span>WeChat: <b>{s.wechat}</b></span>}
-                    {s.whatsapp && <span>WhatsApp: <b>{s.whatsapp}</b></span>}
-                    {s.alibaba_url && (
-                      <a
-                        href={s.alibaba_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-blue-900 font-semibold underline"
+                      <button
+                        onClick={() => {
+                          setEditingSupplierId(s.id);
+                          setSupplierForm({
+                            company_name: s.company_name || s.name || "",
+                            country: s.country || "Китай",
+                            city: s.city || "",
+                            contact_person: s.contact_person || "",
+                            email: s.email || "",
+                            wechat: s.wechat || "",
+                            whatsapp: s.whatsapp || "",
+                            alibaba_url: s.alibaba_url || "",
+                            url_1688: s.url_1688 || "",
+                            searched_items: s.searched_items || "",
+                            price_response: s.price_response || "",
+                            supplier_notes: s.supplier_notes || "",
+                            verification_status: s.verification_status || "В работе",
+                          });
+                          setSupplierModalOpen(true);
+                        }}
+                        className="text-xs font-bold text-blue-900"
                       >
-                        Alibaba
-                      </a>
+                        Изменить
+                      </button>
+                    </div>
+
+                    {flags.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {flags.map((f) => (
+                          <span
+                            key={f.id}
+                            className={`text-[11px] font-semibold px-2 py-0.5 rounded-lg ${
+                              f.flag_status === "green"
+                                ? "bg-emerald-100 text-emerald-900"
+                                : f.flag_status === "rejected"
+                                ? "bg-slate-200 text-slate-600 line-through"
+                                : "bg-red-100 text-red-900"
+                            }`}
+                          >
+                            {f.flag_status === "green"
+                              ? "🟢"
+                              : f.flag_status === "rejected"
+                              ? "⛔"
+                              : "🔴"}{" "}
+                            {f.product_name}
+                            {f.offered_price ? ` — ${f.offered_price} ${f.currency}` : ""}
+                          </span>
+                        ))}
+                      </div>
                     )}
-                    {s.url_1688 && (
-                      <a
-                        href={s.url_1688}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-blue-900 font-semibold underline"
-                      >
-                        1688
-                      </a>
+
+                    {Array.isArray(s.excluded_items) && s.excluded_items.length > 0 && (
+                      <div className="text-xs bg-slate-100 p-2 rounded-xl text-slate-700">
+                        <b>Не торгует:</b> {s.excluded_items.join(", ")}
+                      </div>
                     )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
 
+        {/* РАЗДЕЛ 4: ЗАДАЧИ */}
         {section === "tasks" && (
           <div className="space-y-4">
-            <h1 className="text-lg sm:text-xl font-bold text-slate-900">
-              Задачи и пометки по кейсам
-            </h1>
-
+            <h1 className="text-lg font-bold">Задачи и пометки</h1>
             <form
               onSubmit={handleCreateTask}
-              className="bg-white p-4 rounded-2xl border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm"
+              className="bg-white p-4 rounded-2xl border grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
             >
               <input
                 required
                 value={newTaskTitle}
                 onChange={(e) => setNewTaskTitle(e.target.value)}
-                placeholder="Что нужно сделать (например: запросить цену на платы)..."
-                className="p-2.5 border border-slate-300 rounded-xl"
+                placeholder="Задача..."
+                className="p-2.5 border rounded-xl"
               />
               <select
                 value={newTaskCaseId}
                 onChange={(e) => setNewTaskCaseId(e.target.value)}
-                className="p-2.5 border border-slate-300 rounded-xl bg-white"
+                className="p-2.5 border rounded-xl bg-white"
               >
-                <option value="">Привязать к кейсу (необязательно)</option>
+                <option value="">Привязать к кейсу</option>
                 {cases.map((c) => (
                   <option key={c.id} value={c.id}>
                     #{c.case_code} — {c.title}
@@ -1464,74 +1735,46 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               <input
                 value={newTaskNote}
                 onChange={(e) => setNewTaskNote(e.target.value)}
-                placeholder="Пометка к задаче (кто, какие детали, нюансы)..."
-                className="p-2.5 border border-slate-300 rounded-xl"
+                placeholder="Пометка..."
+                className="p-2.5 border rounded-xl"
               />
-              <div className="flex gap-2">
-                <input
-                  type="date"
-                  value={newTaskDeadline}
-                  onChange={(e) => setNewTaskDeadline(e.target.value)}
-                  className="flex-1 p-2.5 border border-slate-300 rounded-xl"
-                />
-                <button className="px-4 py-2.5 bg-blue-950 text-white font-bold rounded-xl shrink-0">
-                  + Задача
-                </button>
-              </div>
+              <button className="py-2.5 bg-blue-950 text-white font-bold rounded-xl">
+                + Добавить задачу
+              </button>
             </form>
 
-            <div className="space-y-2.5">
-              {tasks.map((t) => {
-                const done = t.status === "Готово";
-                return (
-                  <div
-                    key={t.id}
-                    className="bg-white p-4 rounded-2xl border border-slate-200 flex items-center justify-between gap-3"
-                  >
-                    <div>
-                      <div
-                        className={`text-sm font-bold ${
-                          done ? "line-through text-slate-400" : "text-slate-900"
-                        }`}
-                      >
-                        {t.title}
-                      </div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        {t.cases ? `Кейс #${t.cases.case_code}: ${t.cases.title}` : "Общая задача"}
-                        {t.deadline ? ` • Срок: ${t.deadline}` : ""}
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => toggleTaskStatus(t)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 ${
-                        done
-                          ? "bg-slate-100 text-slate-700"
-                          : "bg-emerald-600 text-white"
-                      }`}
-                    >
-                      {done ? "Вернуть в работу" : "Выполнено"}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
+            {tasks.map((t) => (
+              <div
+                key={t.id}
+                className="bg-white p-3.5 rounded-2xl border flex justify-between items-center text-xs"
+              >
+                <span className={t.status === "Готово" ? "line-through text-slate-400" : "font-bold"}>
+                  {t.title}
+                </span>
+                <button
+                  onClick={() => toggleTaskStatus(t)}
+                  className="px-3 py-1.5 bg-emerald-600 text-white font-bold rounded-xl"
+                >
+                  {t.status === "Готово" ? "Вернуть" : "Готово"}
+                </button>
+              </div>
+            ))}
           </div>
         )}
       </main>
 
-      <nav className="md:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 flex justify-around py-2.5 z-40 no-print">
+      {/* Нижняя навигация на телефоне */}
+      <nav className="md:hidden fixed bottom-0 inset-x-0 bg-white border-t flex justify-around py-2 z-40">
         {[
+          { id: "ai_chats", label: "ИИ Чаты" },
           { id: "cases", label: "Кейсы" },
           { id: "suppliers", label: "Поставщики" },
           { id: "tasks", label: "Задачи" },
         ].map((nav) => (
           <button
             key={nav.id}
-            onClick={() => {
-              setSection(nav.id as any);
-              setSelectedItemId(null);
-            }}
-            className={`text-xs font-bold px-3 py-1 rounded-lg ${
+            onClick={() => setSection(nav.id as any)}
+            className={`text-xs font-bold px-2.5 py-1 rounded-lg ${
               section === nav.id ? "bg-blue-950 text-white" : "text-slate-500"
             }`}
           >
@@ -1540,239 +1783,125 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         ))}
       </nav>
 
+      {/* Модалка создания кейса */}
       {showCreateCase && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-3 sm:p-4 z-50">
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
             onSubmit={handleCreateCaseSubmit}
-            className="bg-white rounded-2xl max-w-2xl w-full p-5 max-h-[92vh] overflow-y-auto space-y-4 shadow-2xl"
+            className="bg-white rounded-2xl max-w-xl w-full p-5 max-h-[90vh] overflow-y-auto space-y-3 text-xs"
           >
-            <div className="flex items-center justify-between border-b pb-3">
-              <div>
-                <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                  Создать кейс
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Укажите покупателя, добавьте товары с фото, ценами и описанием
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCreateCase(false)}
-                className="text-xs font-bold text-slate-500 px-2.5 py-1 rounded-lg bg-slate-100"
-              >
+            <div className="flex justify-between items-center border-b pb-2">
+              <b className="text-base">Создать кейс</b>
+              <button type="button" onClick={() => setShowCreateCase(false)}>
                 Закрыть
               </button>
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
-              <div>
-                <label className="block font-bold mb-1">1. Название кейса *</label>
-                <input
-                  required
-                  value={caseForm.title}
-                  onChange={(e) => setCaseForm({ ...caseForm, title: e.target.value })}
-                  placeholder="Например: Заказ на платы и камеры"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl"
-                />
-              </div>
-              <div>
-                <label className="block font-bold mb-1">2. Имя покупателя *</label>
-                <input
-                  required
-                  value={caseForm.client_name}
-                  onChange={(e) => setCaseForm({ ...caseForm, client_name: e.target.value })}
-                  placeholder="Имя клиента / покупателя"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl"
-                />
-              </div>
-              <div>
-                <label className="block font-semibold mb-1">Приоритет кейса</label>
-                <select
-                  value={caseForm.priority}
-                  onChange={(e) => setCaseForm({ ...caseForm, priority: e.target.value })}
-                  className="w-full p-2.5 border border-slate-300 rounded-xl bg-white"
-                >
-                  <option>Низкий</option>
-                  <option>Средний</option>
-                  <option>Высокий</option>
-                  <option>Срочный</option>
-                </select>
-              </div>
-              <div>
-                <label className="block font-semibold mb-1">Сроки</label>
-                <input
-                  type="date"
-                  value={caseForm.deadline}
-                  onChange={(e) => setCaseForm({ ...caseForm, deadline: e.target.value })}
-                  className="w-full p-2.5 border border-slate-300 rounded-xl"
-                />
-              </div>
+            <input
+              required
+              value={caseForm.title}
+              onChange={(e) => setCaseForm({ ...caseForm, title: e.target.value })}
+              placeholder="Название кейса *"
+              className="w-full p-2.5 border rounded-xl"
+            />
+            <input
+              required
+              value={caseForm.client_name}
+              onChange={(e) => setCaseForm({ ...caseForm, client_name: e.target.value })}
+              placeholder="Имя покупателя *"
+              className="w-full p-2.5 border rounded-xl"
+            />
+            <div className="flex justify-between items-center pt-1">
+              <b>Товары в кейсе ({draftItems.length})</b>
+              <button
+                type="button"
+                onClick={() => setDraftItems((p) => [...p, emptyDraftItem()])}
+                className="text-blue-900 font-bold"
+              >
+                + Ещё товар
+              </button>
             </div>
-
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <label className="text-xs sm:text-sm font-bold text-slate-900">
-                  Товары в кейсе ({draftItems.length})
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setDraftItems((prev) => [...prev, emptyDraftItem()])}
-                  className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-950 border border-blue-200 text-xs font-bold rounded-xl"
-                >
-                  + Добавить ещё товар в кейс
-                </button>
-              </div>
-
-              {draftItems.map((it, idx) => (
-                <div
-                  key={idx}
-                  className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2.5 text-xs"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-700">Товар #{idx + 1}</span>
-                    {draftItems.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDraftItems((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="text-red-600 font-semibold"
-                      >
-                        Удалить
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <input
-                      required
-                      value={it.name}
-                      onChange={(e) =>
-                        setDraftItems((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, name: e.target.value } : row))
-                        )
-                      }
-                      placeholder="Название товара (напр. 100 плат) *"
-                      className="p-2 bg-white border rounded-xl sm:col-span-2"
-                    />
-                    <div className="flex gap-1.5">
-                      <input
-                        type="number"
-                        value={it.quantity}
-                        onChange={(e) =>
-                          setDraftItems((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, quantity: e.target.value } : row
-                            )
-                          )
-                        }
-                        placeholder="Кол-во"
-                        className="w-20 p-2 bg-white border rounded-xl"
-                      />
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={it.target_price}
-                        onChange={(e) =>
-                          setDraftItems((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, target_price: e.target.value } : row
-                            )
-                          )
-                        }
-                        placeholder="Цена"
-                        className="flex-1 p-2 bg-white border rounded-xl"
-                      />
-                      <select
-                        value={it.currency}
-                        onChange={(e) =>
-                          setDraftItems((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, currency: e.target.value } : row
-                            )
-                          )
-                        }
-                        className="p-2 bg-white border rounded-xl"
-                      >
-                        <option>USD</option>
-                        <option>CNY</option>
-                        <option>EUR</option>
-                      </select>
-                    </div>
-                  </div>
-
+            {draftItems.map((it, idx) => (
+              <div key={idx} className="p-3 bg-slate-50 border rounded-xl space-y-2">
+                <input
+                  required
+                  value={it.name}
+                  onChange={(e) =>
+                    setDraftItems((p) =>
+                      p.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r))
+                    )
+                  }
+                  placeholder="Название товара (напр. NVIDIA H100) *"
+                  className="w-full p-2 bg-white border rounded-xl"
+                />
+                <div className="flex gap-2">
                   <input
-                    value={it.description}
+                    type="number"
+                    value={it.quantity}
                     onChange={(e) =>
-                      setDraftItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, description: e.target.value } : row
-                        )
+                      setDraftItems((p) =>
+                        p.map((r, i) => (i === idx ? { ...r, quantity: e.target.value } : r))
                       )
                     }
-                    placeholder="Описание товара (характеристики, модель, детали)"
-                    className="w-full p-2 bg-white border rounded-xl"
+                    placeholder="Кол-во"
+                    className="w-24 p-2 bg-white border rounded-xl"
                   />
-
-                  <div className="flex items-center justify-between gap-3 pt-1">
-                    <label className="cursor-pointer px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-semibold text-slate-800">
-                      {it.photo_url ? "Фото прикреплено ✓ (заменить)" : "+ Прикрепить фото товара"}
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={(e) => handleDraftPhotoChange(idx, e)}
-                        className="hidden"
-                      />
-                    </label>
-                    {it.photo_url && (
-                      <img
-                        src={it.photo_url}
-                        alt={it.name || "preview"}
-                        className="w-11 h-11 rounded-lg object-cover border"
-                      />
-                    )}
-                  </div>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={it.target_price}
+                    onChange={(e) =>
+                      setDraftItems((p) =>
+                        p.map((r, i) => (i === idx ? { ...r, target_price: e.target.value } : r))
+                      )
+                    }
+                    placeholder="Целевая цена"
+                    className="flex-1 p-2 bg-white border rounded-xl"
+                  />
+                  <select
+                    value={it.currency}
+                    onChange={(e) =>
+                      setDraftItems((p) =>
+                        p.map((r, i) => (i === idx ? { ...r, currency: e.target.value } : r))
+                      )
+                    }
+                    className="p-2 bg-white border rounded-xl"
+                  >
+                    <option>USD</option>
+                    <option>CNY</option>
+                    <option>EUR</option>
+                  </select>
                 </div>
-              ))}
-            </div>
-
-            <div className="text-xs">
-              <label className="block font-semibold mb-1">
-                Дополнительное описание именно к кейсу
-              </label>
-              <textarea
-                rows={2}
-                value={caseForm.description}
-                onChange={(e) => setCaseForm({ ...caseForm, description: e.target.value })}
-                placeholder="Любые дополнительные пожелания к заказу в целом..."
-                className="w-full p-2.5 border border-slate-300 rounded-xl"
-              />
-            </div>
-
+                <label className="inline-block cursor-pointer px-2.5 py-1 bg-white border rounded-lg">
+                  {it.photo_url ? "Фото загружено ✓" : "+ Фото товара"}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => handleDraftPhotoChange(idx, e)}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            ))}
             <button
-              type="submit"
               disabled={creatingCase}
-              className="w-full py-3 bg-blue-950 hover:bg-blue-900 text-white text-sm font-bold rounded-xl"
+              className="w-full py-3 bg-blue-950 text-white font-bold rounded-xl"
             >
-              {creatingCase ? "Создаём кейс..." : "Сохранить и создать кейс"}
+              {creatingCase ? "Создаём..." : "Создать кейс"}
             </button>
           </form>
         </div>
       )}
 
+      {/* Модалка добавления товара в кейс */}
       {addItemOpen && activeCase && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
             onSubmit={handleAddItemToExistingCase}
             className="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 text-xs"
           >
-            <div className="flex justify-between items-center border-b pb-2">
-              <b className="text-sm">Добавить товар в кейс #{activeCase.case_code}</b>
-              <button
-                type="button"
-                onClick={() => setAddItemOpen(false)}
-                className="text-slate-500 font-bold"
-              >
+            <div className="flex justify-between">
+              <b>Добавить товар в кейс #{activeCase.case_code}</b>
+              <button type="button" onClick={() => setAddItemOpen(false)}>
                 Закрыть
               </button>
             </div>
@@ -1783,155 +1912,48 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
               placeholder="Название товара *"
               className="w-full p-2.5 border rounded-xl"
             />
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                type="number"
-                value={newItemForm.quantity}
-                onChange={(e) => setNewItemForm({ ...newItemForm, quantity: e.target.value })}
-                placeholder="Кол-во"
-                className="p-2.5 border rounded-xl"
-              />
-              <input
-                type="number"
-                step="0.01"
-                value={newItemForm.target_price}
-                onChange={(e) => setNewItemForm({ ...newItemForm, target_price: e.target.value })}
-                placeholder="Цена"
-                className="p-2.5 border rounded-xl"
-              />
-              <select
-                value={newItemForm.currency}
-                onChange={(e) => setNewItemForm({ ...newItemForm, currency: e.target.value })}
-                className="p-2.5 border rounded-xl bg-white"
-              >
-                <option>USD</option>
-                <option>CNY</option>
-                <option>EUR</option>
-              </select>
-            </div>
-            <textarea
-              rows={2}
-              value={newItemForm.description}
-              onChange={(e) => setNewItemForm({ ...newItemForm, description: e.target.value })}
-              placeholder="Описание товара"
-              className="w-full p-2.5 border rounded-xl"
-            />
-            <label className="inline-block cursor-pointer px-3 py-2 bg-slate-100 rounded-xl font-semibold">
-              {newItemForm.photo_url ? "Фото загружено ✓" : "+ Загрузить фото товара"}
-              <input
-                type="file"
-                accept="image/*"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  const url = await uploadPhotoToStorage(file, "items");
-                  if (url) setNewItemForm((prev) => ({ ...prev, photo_url: url }));
-                }}
-                className="hidden"
-              />
-            </label>
             <button className="w-full py-2.5 bg-blue-950 text-white font-bold rounded-xl">
-              Добавить товар
+              Добавить
             </button>
           </form>
         </div>
       )}
 
+      {/* Модалка поставщика */}
       {supplierModalOpen && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
             onSubmit={handleSaveSupplier}
-            className="bg-white rounded-2xl max-w-lg w-full p-5 max-h-[90vh] overflow-y-auto space-y-2.5 text-xs"
+            className="bg-white rounded-2xl max-w-md w-full p-5 space-y-3 text-xs"
           >
-            <div className="flex justify-between items-center border-b pb-2">
-              <b className="text-sm">
-                {editingSupplierId ? "Редактировать поставщика" : "Новый поставщик в базу"}
-              </b>
-              <button
-                type="button"
-                onClick={() => setSupplierModalOpen(false)}
-                className="text-slate-500 font-bold"
-              >
+            <div className="flex justify-between">
+              <b>Поставщик</b>
+              <button type="button" onClick={() => setSupplierModalOpen(false)}>
                 Закрыть
               </button>
             </div>
-
             <input
               required
               value={supplierForm.company_name}
               onChange={(e) => setSupplierForm({ ...supplierForm, company_name: e.target.value })}
-              placeholder="Название поставщика / компании *"
+              placeholder="Название компании *"
               className="w-full p-2.5 border rounded-xl"
             />
-
-            <div>
-              <label className="block font-bold mb-1">Что я искал у этого поставщика</label>
-              <input
-                value={supplierForm.searched_items}
-                onChange={(e) => setSupplierForm({ ...supplierForm, searched_items: e.target.value })}
-                placeholder="Например: платы управления, камеры 1080p, разъёмы..."
-                className="w-full p-2.5 border rounded-xl"
-              />
-            </div>
-
-            <div>
-              <label className="block font-bold mb-1">Ответ поставщика и цена</label>
-              <textarea
-                rows={2}
-                value={supplierForm.price_response}
-                onChange={(e) => setSupplierForm({ ...supplierForm, price_response: e.target.value })}
-                placeholder="Например: предложил $3.80 за штуку при заказе от 100 шт, срок 10 дней"
-                className="w-full p-2.5 border rounded-xl"
-              />
-            </div>
-
-            <div>
-              <label className="block font-semibold mb-1">Дополнительные пометки по поставщику</label>
-              <textarea
-                rows={2}
-                value={supplierForm.supplier_notes}
-                onChange={(e) => setSupplierForm({ ...supplierForm, supplier_notes: e.target.value })}
-                placeholder="Надёжность, нюансы по доставке, общению..."
-                className="w-full p-2.5 border rounded-xl"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                value={supplierForm.contact_person}
-                onChange={(e) => setSupplierForm({ ...supplierForm, contact_person: e.target.value })}
-                placeholder="Контактное лицо"
-                className="p-2 border rounded-xl"
-              />
-              <input
-                value={supplierForm.city}
-                onChange={(e) => setSupplierForm({ ...supplierForm, city: e.target.value })}
-                placeholder="Город (напр. Shenzhen)"
-                className="p-2 border rounded-xl"
-              />
-              <input
-                value={supplierForm.wechat}
-                onChange={(e) => setSupplierForm({ ...supplierForm, wechat: e.target.value })}
-                placeholder="WeChat"
-                className="p-2 border rounded-xl"
-              />
-              <input
-                value={supplierForm.whatsapp}
-                onChange={(e) => setSupplierForm({ ...supplierForm, whatsapp: e.target.value })}
-                placeholder="WhatsApp"
-                className="p-2 border rounded-xl"
-              />
-            </div>
-
             <input
-              value={supplierForm.alibaba_url}
-              onChange={(e) => setSupplierForm({ ...supplierForm, alibaba_url: e.target.value })}
-              placeholder="Ссылка на Alibaba"
-              className="w-full p-2 border rounded-xl"
+              value={supplierForm.searched_items}
+              onChange={(e) => setSupplierForm({ ...supplierForm, searched_items: e.target.value })}
+              placeholder="Подтверждённые товары"
+              className="w-full p-2.5 border rounded-xl"
             />
-
-            <button className="w-full py-2.5 bg-blue-950 text-white text-sm font-bold rounded-xl">
-              Сохранить поставщика
+            <textarea
+              rows={2}
+              value={supplierForm.price_response}
+              onChange={(e) => setSupplierForm({ ...supplierForm, price_response: e.target.value })}
+              placeholder="Цены и условия"
+              className="w-full p-2.5 border rounded-xl"
+            />
+            <button className="w-full py-2.5 bg-blue-950 text-white font-bold rounded-xl">
+              Сохранить
             </button>
           </form>
         </div>
