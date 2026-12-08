@@ -74,7 +74,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
   const [tzText, setTzText] = useState("");
   const [tzPhotoUrl, setTzPhotoUrl] = useState("");
   const [parsingTz, setParsingTz] = useState(false);
-  const [tzAdvice, setTzAdvice] = useState<string | null>(null);
 
   // Финальный отчёт для клиента по кейсу
   const [buildingClientReport, setBuildingClientReport] = useState(false);
@@ -263,7 +262,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       excluded_items: s.excluded_items || [],
     }));
 
-    // Передаём текущий тред только если пользователь явно включил "Дополнить этот чат"
     const existingThreadContext =
       appendToSelectedThread && activeThread
         ? {
@@ -477,7 +475,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     }
   }
 
-  // Создание кейса из ТЗ клиента + советы по поиску
   async function handleTzFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -513,9 +510,18 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
       }
 
       const p = data.result;
-      const itemsArr = Array.isArray(p.items) && p.items.length > 0
-        ? p.items
-        : [{ name: p.title || "Товар из ТЗ", description: tzText.trim(), quantity: 1, target_price: 0, currency: "USD" }];
+      const itemsArr =
+        Array.isArray(p.items) && p.items.length > 0
+          ? p.items
+          : [
+              {
+                name: p.title || "Товар из ТЗ",
+                description: tzText.trim(),
+                quantity: 1,
+                target_price: 0,
+                currency: "USD",
+              },
+            ];
 
       const { data: createdCase, error: caseErr } = await supabase
         .from("cases")
@@ -554,7 +560,6 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
         }))
       );
 
-      setTzAdvice(p.search_advice || "Кейс создан.");
       setTzText("");
       setTzPhotoUrl("");
       setTzModalOpen(false);
@@ -567,18 +572,41 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
     }
   }
 
-  // Финальный отчёт для клиента по выбранному кейсу
+  // Строгая фильтрация только по товарам и поставщикам активного кейса
   async function handleBuildClientReport() {
     if (!activeCase) return;
     setBuildingClientReport(true);
     try {
-      const relevantFlags = productFlags.filter(
-        (f) =>
-          f.case_id === activeCase.id ||
-          activeCaseItems.some(
-            (it) => it.name.toLowerCase() === (f.product_name || "").toLowerCase()
-          )
+      const caseItemIds = new Set(activeCaseItems.map((it) => it.id));
+      const caseItemNames = activeCaseItems
+        .map((it) => (it.name || "").toLowerCase().trim())
+        .filter(Boolean);
+
+      const relevantFlags = productFlags.filter((f) => {
+        if (f.case_id === activeCase.id) return true;
+        if (f.case_item_id && caseItemIds.has(f.case_item_id)) return true;
+        const flagName = (f.product_name || "").toLowerCase().trim();
+        return caseItemNames.some(
+          (itemName) =>
+            itemName.length >= 2 &&
+            (flagName.includes(itemName) || itemName.includes(flagName))
+        );
+      });
+
+      const relevantSupplierIds = new Set(
+        relevantFlags.map((f) => f.supplier_id).filter(Boolean)
       );
+
+      const relevantSuppliers = suppliers
+        .filter((s) => relevantSupplierIds.has(s.id))
+        .map((s) => ({
+          id: s.id,
+          name: s.company_name || s.name,
+          excluded_items: s.excluded_items || [],
+          price_response: s.price_response,
+          supplier_notes: s.supplier_notes,
+        }));
+
       const res = await fetch("/api/ai", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -587,13 +615,7 @@ export default function WorkspaceApp({ initialUser, initialProfile }: WorkspaceA
           caseInfo: activeCase,
           itemsInfo: activeCaseItems,
           flagsInfo: relevantFlags,
-          suppliersInfo: suppliers.map((s) => ({
-            id: s.id,
-            name: s.company_name || s.name,
-            excluded_items: s.excluded_items || [],
-            price_response: s.price_response,
-            supplier_notes: s.supplier_notes,
-          })),
+          suppliersInfo: relevantSuppliers,
         }),
       });
       const data = await res.json();
@@ -1702,13 +1724,12 @@ ${clientReport.next_steps}`;
                   </div>
                 </div>
 
-                {/* Финальный отчёт агента для клиента */}
                 {clientReport && (
                   <div className="bg-white p-5 rounded-2xl border-2 border-emerald-500 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
                       <div>
                         <div className="text-xs font-bold uppercase text-emerald-700">
-                          Готовый отчёт агента для покупателя
+                          Готовый отчёт агента для покупателя (требует вашей проверки перед отправкой)
                         </div>
                         <h2 className="text-base font-bold text-slate-900">
                           Кейс #{activeCase.case_code}: {activeCase.title} ({activeCase.client_name})
@@ -2148,7 +2169,6 @@ ${clientReport.next_steps}`;
         ))}
       </nav>
 
-      {/* Модалка создания кейса из ТЗ клиента */}
       {tzModalOpen && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
@@ -2199,7 +2219,6 @@ ${clientReport.next_steps}`;
         </div>
       )}
 
-      {/* Модалка создания кейса вручную */}
       {showCreateCase && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <form
