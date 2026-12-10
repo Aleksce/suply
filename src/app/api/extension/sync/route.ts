@@ -11,49 +11,74 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders });
 }
 
-function normalizeSupplierName(name: string): string {
-  return (name || "")
-    .toLowerCase()
-    .replace(/\b(co\.?|ltd\.?|limited|inc\.?|corp\.?|corporation|company|group|factory|industrial|technology|technologies|trading|trade)\b/gi, " ")
-    .replace(/[^a-zа-яё0-9]+/gi, " ")
-    .trim()
-    .replace(/\s+/g, " ");
+function cleanAlibabaNoise(raw: string): string {
+  const lines = (raw || "").split(/\r?\n/);
+  const cleaned: string[] = [];
+
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) continue;
+
+    if (
+      /\b202\d-\d{1,2}-\d{1,2}\b/.test(t) &&
+      /(co\.?|ltd\.?|limited|technology|electronic|trade|industrial|components|equipment)/i.test(t)
+    ) {
+      continue;
+    }
+
+    if (
+      /^(view history with|keep chats and transactions|learn more|view notes|complete inquiry|create order|press "enter" to send|send|my alibaba|deliver to:|start selling|feedback now|need translation\?|ai mode|⚡ в supplyflow)$/i.test(
+        t
+      )
+    ) {
+      continue;
+    }
+
+    if (/^[a-zа-яё0-9]{1,2}$/i.test(t)) {
+      continue;
+    }
+
+    cleaned.push(t);
+  }
+
+  return cleaned.join("\n").slice(-3800);
 }
 
-function normalizeProductKey(name: string): string {
-  return (name || "")
+function normalizeName(val: string): string {
+  return (val || "")
+    .toLowerCase()
+    .replace(
+      /\b(co\.?|ltd\.?|limited|inc\.?|corp\.?|corporation|company|group|factory|industrial|technology|technologies|trading|trade|electronic|electronics)\b/gi,
+      " "
+    )
+    .replace(/[^a-zа-яё0-9]+/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeProduct(val: string): string {
+  return (val || "")
     .toLowerCase()
     .replace(/\b(tubes|tube)\b/gi, "tube")
     .replace(/\b(rods|rod)\b/gi, "rod")
     .replace(/\b(pieces|piece|pcs|pc)\b/gi, "pcs")
     .replace(/[^a-zа-яё0-9]+/gi, " ")
-    .trim()
-    .replace(/\s+/g, " ");
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-function extractOnlyNewPart(incomingText: string, previousMessages: any[]): string {
-  const cleanIncoming = (incomingText || "").trim();
-  if (!previousMessages || previousMessages.length === 0) {
-    return cleanIncoming.slice(-3800);
+function extractNewSegment(cleanedText: string, prevTexts: string[]): string {
+  if (!prevTexts.length) return cleanedText.slice(-3800);
+  const lastPrev = (prevTexts[prevTexts.length - 1] || "").trim();
+  if (!lastPrev) return cleanedText.slice(-3800);
+
+  const anchor = lastPrev.slice(-160);
+  const idx = cleanedText.lastIndexOf(anchor);
+  if (idx !== -1) {
+    const start = Math.max(0, idx - 200);
+    return cleanedText.slice(start).slice(-3800);
   }
-
-  const lastSaved = (previousMessages[previousMessages.length - 1]?.original_text || "").trim();
-  if (!lastSaved) {
-    return cleanIncoming.slice(-3800);
-  }
-
-  const anchor = lastSaved.slice(-180);
-  const anchorPos = cleanIncoming.lastIndexOf(anchor);
-
-  if (anchorPos !== -1) {
-    const delta = cleanIncoming.slice(anchorPos + anchor.length).trim();
-    if (delta.length > 10) {
-      const contextStart = Math.max(0, anchorPos - 250);
-      return cleanIncoming.slice(contextStart).slice(-3800);
-    }
-  }
-
-  return cleanIncoming.slice(-3800);
+  return cleanedText.slice(-3800);
 }
 
 export async function POST(req: Request) {
@@ -79,9 +104,14 @@ export async function POST(req: Request) {
       supabase.from("case_items").select("id, case_id, name, quantity, target_price, currency"),
       supabase
         .from("suppliers")
-        .select("id, name, company_name, contact_person, excluded_items, is_verified, searched_items, price_response, supplier_notes, alibaba_url")
+        .select(
+          "id, name, company_name, contact_person, excluded_items, is_verified, searched_items, price_response, supplier_notes, alibaba_url"
+        )
         .order("created_at", { ascending: true }),
-      supabase.from("supplier_threads").select("id, supplier_id, title, supplier_language").order("created_at", { ascending: true }),
+      supabase
+        .from("supplier_threads")
+        .select("id, supplier_id, title, supplier_language")
+        .order("created_at", { ascending: true }),
       supabase
         .from("thread_messages")
         .select("id, thread_id, sender, original_text, russian_translation")
@@ -96,31 +126,42 @@ export async function POST(req: Request) {
     const allMessages = msgsRes.data || [];
     const productFlags = flagsRes.data || [];
 
-    const headerClean = (supplierHeader || "").trim().toLowerCase();
-    const headerNorm = normalizeSupplierName(supplierHeader || "");
+    const cleanedChat = cleanAlibabaNoise(chatText || "");
+    const headerNorm = normalizeName(supplierHeader || "");
 
-    const preMatchedSupplier =
+    const matchedSupplier =
       suppliers.find((s) => {
-        const rawName = (s.company_name || s.name || "").trim();
-        const rawLower = rawName.toLowerCase();
-        const rawNorm = normalizeSupplierName(rawName);
-        const contactLower = (s.contact_person || "").trim().toLowerCase();
+        const comp = (s.company_name || s.name || "").trim();
+        const contact = (s.contact_person || "").trim();
+        const compNorm = normalizeName(comp);
+        const contactNorm = normalizeName(contact);
 
-        if (rawLower.length >= 3 && headerClean.includes(rawLower)) return true;
-        if (contactLower.length >= 3 && headerClean.includes(contactLower)) return true;
-        if (rawNorm.length >= 4 && headerNorm.includes(rawNorm)) return true;
+        if (headerNorm.length >= 3 && compNorm.length >= 3 && headerNorm.includes(compNorm)) {
+          return true;
+        }
+        if (
+          headerNorm.length >= 3 &&
+          contactNorm.length >= 3 &&
+          headerNorm.includes(contactNorm)
+        ) {
+          return true;
+        }
         return false;
       }) || null;
 
-    const existingThread = preMatchedSupplier
-      ? threads.find((t) => t.supplier_id === preMatchedSupplier.id) || null
+    const existingThread = matchedSupplier
+      ? threads.find((t) => t.supplier_id === matchedSupplier.id) || null
       : null;
 
-    const existingMsgs = existingThread
-      ? allMessages.filter((m) => m.thread_id === existingThread.id && m.sender === "supplier")
+    const prevSupplierMsgs = existingThread
+      ? allMessages
+          .filter((m) => m.thread_id === existingThread.id && m.sender === "supplier")
+          .map((m) => m.original_text || "")
       : [];
 
-    const textForAi = extractOnlyNewPart(chatText || "", existingMsgs);
+    const textForAi = matchedSupplier
+      ? extractNewSegment(cleanedChat, prevSupplierMsgs)
+      : cleanedChat.slice(-3800);
 
     const casesContext = cases.slice(0, 15).map((c) => ({
       id: c.id,
@@ -142,16 +183,16 @@ export async function POST(req: Request) {
       excluded: s.excluded_items || [],
     }));
 
-    // Передаём ИИ уже известные данные и флажки этого поставщика, чтобы он понимал, что уже есть, а что новое
-    const existingSupplierFlags = preMatchedSupplier
-      ? productFlags.filter((f) => f.supplier_id === preMatchedSupplier.id)
+    const existingFlagsForSup = matchedSupplier
+      ? productFlags.filter((f) => f.supplier_id === matchedSupplier.id)
       : [];
 
-    const existingThreadContext = preMatchedSupplier
+    // Контекст прошлого треда передаём ТОЛЬКО если поставщик уже найден в базе
+    const existingThreadContext = matchedSupplier
       ? {
-          supplier_id: preMatchedSupplier.id,
-          supplier_name: preMatchedSupplier.company_name || preMatchedSupplier.name,
-          existing_items_and_prices: existingSupplierFlags.map((f) => ({
+          supplier_id: matchedSupplier.id,
+          supplier_name: matchedSupplier.company_name || matchedSupplier.name,
+          existing_flags: existingFlagsForSup.map((f) => ({
             product_name: f.product_name,
             status: f.flag_status,
             price: f.offered_price,
@@ -160,8 +201,7 @@ export async function POST(req: Request) {
             lead_time: f.lead_time,
             notes: f.notes,
           })),
-          excluded_items: preMatchedSupplier.excluded_items || [],
-          last_summary: existingMsgs[existingMsgs.length - 1]?.russian_translation || "",
+          excluded_items: matchedSupplier.excluded_items || [],
         }
       : null;
 
@@ -171,9 +211,12 @@ export async function POST(req: Request) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: "analyze_chat",
-        supplierHeader: (supplierHeader || "").slice(0, 150),
-        chatText: `${summaryText ? `СВОДКА ALIBABA:\n${summaryText.slice(0, 1200)}\n\n` : ""}${textForAi}`,
-        userHint: "",
+        supplierHeader: (supplierHeader || "").slice(0, 140),
+        chatText: `${
+          summaryText ? `СВОДКА:\n${cleanAlibabaNoise(summaryText).slice(0, 900)}\n\n` : ""
+        }${textForAi}`,
+        userHint:
+          "Определи ТОЛЬКО основного поставщика активного диалога. Если это новый поставщик — не привязывай его к чужому треду и не смешивай с другими контактами.",
         casesContext,
         suppliersContext,
         existingThreadContext,
@@ -198,35 +241,36 @@ export async function POST(req: Request) {
       .filter((it: any) => it.flag_status === "green")
       .map((it: any) => it.product_name);
 
-    const detectedCompany = (
-      preMatchedSupplier?.company_name ||
-      preMatchedSupplier?.name ||
+    const finalSupplierName = (
+      matchedSupplier?.company_name ||
+      matchedSupplier?.name ||
       parsed.supplier_name ||
       supplierHeader ||
       parsed.contact_person ||
-      `Поставщик ${new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}`
+      "Поставщик Alibaba"
     ).trim();
 
-    const detectedNorm = normalizeSupplierName(detectedCompany);
+    const finalNorm = normalizeName(finalSupplierName);
 
-    // Ищем существующего поставщика по ID, точному имени или нормализованному имени
-    let supplierId = parsed.matched_supplier_id || preMatchedSupplier?.id || null;
+    let supplierId = matchedSupplier?.id || parsed.matched_supplier_id || null;
     if (!supplierId) {
-      const matchedExisting = suppliers.find((s) => {
-        const sRaw = (s.company_name || s.name || "").trim();
-        if (sRaw.toLowerCase() === detectedCompany.toLowerCase()) return true;
-        const sNorm = normalizeSupplierName(sRaw);
-        return sNorm.length >= 4 && sNorm === detectedNorm;
+      const foundByNorm = suppliers.find((s) => {
+        const sNorm = normalizeName(s.company_name || s.name || "");
+        const cNorm = normalizeName(s.contact_person || "");
+        return (
+          (sNorm.length >= 3 && sNorm === finalNorm) ||
+          (cNorm.length >= 3 && cNorm === finalNorm)
+        );
       });
-      if (matchedExisting) supplierId = matchedExisting.id;
+      if (foundByNorm) supplierId = foundByNorm.id;
     }
 
     if (!supplierId) {
       const { data: createdSup, error: supErr } = await supabase
         .from("suppliers")
         .insert({
-          name: detectedCompany,
-          company_name: detectedCompany,
+          name: finalSupplierName,
+          company_name: finalSupplierName,
           contact_person: parsed.contact_person || null,
           alibaba_url: pageUrl || null,
           searched_items: greenNames.join(", ") || null,
@@ -241,7 +285,7 @@ export async function POST(req: Request) {
 
       if (supErr || !createdSup) {
         return NextResponse.json(
-          { ok: false, error: supErr?.message || "Не удалось создать поставщика" },
+          { ok: false, error: supErr?.message || "Ошибка создания поставщика" },
           { status: 500, headers: corsHeaders }
         );
       }
@@ -251,11 +295,11 @@ export async function POST(req: Request) {
       const mergedExcluded = Array.from(
         new Set([...(currentSup?.excluded_items || []), ...rejectedNames])
       );
-      const existingGreen = (currentSup?.searched_items || "")
+      const prevGreen = (currentSup?.searched_items || "")
         .split(",")
         .map((x: string) => x.trim())
         .filter(Boolean);
-      const mergedGreen = Array.from(new Set([...existingGreen, ...greenNames]));
+      const mergedGreen = Array.from(new Set([...prevGreen, ...greenNames]));
 
       const mergedNotes = [currentSup?.supplier_notes, parsed.incoming_summary_ru]
         .filter(Boolean)
@@ -285,7 +329,7 @@ export async function POST(req: Request) {
         .from("supplier_threads")
         .insert({
           supplier_id: supplierId,
-          title: detectedCompany,
+          title: finalSupplierName,
           supplier_language: parsed.supplier_language || "en",
           last_summary: parsed.incoming_summary_ru || "",
           updated_at: new Date().toISOString(),
@@ -316,21 +360,19 @@ export async function POST(req: Request) {
       });
     }
 
-    // Дополняем и обновляем флажки поставщика без дублей по нормализованному названию товара
-    const currentSupplierFlags = productFlags.filter((f) => f.supplier_id === supplierId);
+    const supFlags = productFlags.filter((f) => f.supplier_id === supplierId);
 
     for (const it of itemsList) {
       const pName = (it.product_name || "").trim();
       if (!pName) continue;
 
-      const pKey = normalizeProductKey(pName);
-      const existingFlag = currentSupplierFlags.find(
+      const pKey = normalizeProduct(pName);
+      const existingFlag = supFlags.find(
         (f) =>
           f.product_name.toLowerCase() === pName.toLowerCase() ||
-          (pKey.length >= 4 && normalizeProductKey(f.product_name) === pKey)
+          (pKey.length >= 4 && normalizeProduct(f.product_name) === pKey)
       );
 
-      // Не понижаем "green" на "red", если товар уже подтверждён ранее
       const nextStatus =
         existingFlag?.flag_status === "green" && it.flag_status === "red"
           ? "green"
@@ -374,7 +416,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         ok: true,
-        supplierName: detectedCompany,
+        supplierName: finalSupplierName,
         summary: parsed.incoming_summary_ru,
         itemsCount: itemsList.length,
       },
