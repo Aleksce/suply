@@ -11,6 +11,35 @@ export async function OPTIONS() {
   return NextResponse.json({}, { headers: corsHeaders });
 }
 
+// Выделяем только новую часть переписки, которой ещё нет в сохранённых сообщениях треда
+function extractOnlyNewPart(incomingText: string, previousMessages: any[]): string {
+  const cleanIncoming = (incomingText || "").trim();
+  if (!previousMessages || previousMessages.length === 0) {
+    return cleanIncoming.slice(-3800);
+  }
+
+  const lastSaved = (previousMessages[previousMessages.length - 1]?.original_text || "").trim();
+  if (!lastSaved) {
+    return cleanIncoming.slice(-3800);
+  }
+
+  // Берём хвост последнего сохранённого сообщения (последние 180 символов) как якорь
+  const anchor = lastSaved.slice(-180);
+  const anchorPos = cleanIncoming.lastIndexOf(anchor);
+
+  if (anchorPos !== -1) {
+    const delta = cleanIncoming.slice(anchorPos + anchor.length).trim();
+    if (delta.length > 10) {
+      // Оставляем немного контекста перед новыми сообщениями + сами новые сообщения
+      const contextStart = Math.max(0, anchorPos - 250);
+      return cleanIncoming.slice(contextStart).slice(-3800);
+    }
+  }
+
+  // Если якорь не совпал (например, интерфейс Alibaba перерисовал блок), берём свежий хвост
+  return cleanIncoming.slice(-3800);
+}
+
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -29,12 +58,12 @@ export async function POST(req: Request) {
       process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
     const supabase = createClient(supabaseUrl, supabaseKey);
 
-    // Загружаем актуальные кейсы и поставщиков
-    const [casesRes, itemsRes, suppsRes, threadsRes, flagsRes] = await Promise.all([
-      supabase.from("cases").select("*").eq("is_archived", false),
-      supabase.from("case_items").select("*"),
-      supabase.from("suppliers").select("*"),
-      supabase.from("supplier_threads").select("*"),
+    const [casesRes, itemsRes, suppsRes, threadsRes, msgsRes, flagsRes] = await Promise.all([
+      supabase.from("cases").select("id, case_code, title").eq("is_archived", false),
+      supabase.from("case_items").select("id, case_id, name, quantity, target_price, currency"),
+      supabase.from("suppliers").select("id, name, company_name, contact_person, excluded_items, is_verified, searched_items"),
+      supabase.from("supplier_threads").select("id, supplier_id, title, supplier_language"),
+      supabase.from("thread_messages").select("id, thread_id, sender, original_text, russian_translation").order("created_at", { ascending: true }),
       supabase.from("supplier_product_flags").select("*"),
     ]);
 
@@ -42,43 +71,74 @@ export async function POST(req: Request) {
     const allItems = itemsRes.data || [];
     const suppliers = suppsRes.data || [];
     const threads = threadsRes.data || [];
+    const allMessages = msgsRes.data || [];
     const productFlags = flagsRes.data || [];
 
-    const casesContext = cases.map((c) => ({
+    // Предварительно ищем поставщика по заголовку вкладки, чтобы достать его прошлую переписку
+    const headerClean = (supplierHeader || "").trim().toLowerCase();
+    const preMatchedSupplier = headerClean
+      ? suppliers.find((s) => {
+          const sName = (s.company_name || s.name || "").trim().toLowerCase();
+          const cPerson = (s.contact_person || "").trim().toLowerCase();
+          return (
+            (sName.length >= 2 && headerClean.includes(sName)) ||
+            (cPerson.length >= 2 && headerClean.includes(cPerson))
+          );
+        })
+      : null;
+
+    const existingThread = preMatchedSupplier
+      ? threads.find((t) => t.supplier_id === preMatchedSupplier.id) || null
+      : null;
+
+    const existingMsgs = existingThread
+      ? allMessages.filter((m) => m.thread_id === existingThread.id && m.sender === "supplier")
+      : [];
+
+    const textForAi = extractOnlyNewPart(chatText || "", existingMsgs);
+
+    // Компактный контекст кейсов и поставщиков (экономит тысячи токенов против ошибки 413)
+    const casesContext = cases.slice(0, 15).map((c) => ({
       id: c.id,
-      case_code: c.case_code,
+      code: c.case_code,
       title: c.title,
       items: allItems
         .filter((it) => it.case_id === c.id)
         .map((it) => ({
           id: it.id,
           name: it.name,
-          quantity: it.quantity,
-          target_price: it.target_price,
-          currency: it.currency,
+          qty: it.quantity,
         })),
     }));
 
-    const suppliersContext = suppliers.map((s) => ({
+    const suppliersContext = suppliers.slice(0, 30).map((s) => ({
       id: s.id,
       name: s.company_name || s.name,
-      contact_person: s.contact_person,
-      excluded_items: s.excluded_items || [],
+      contact: s.contact_person,
+      excluded: s.excluded_items || [],
     }));
 
-    // Вызываем наш внутренний /api/ai
+    const existingThreadContext = existingThread
+      ? {
+          supplier_id: existingThread.supplier_id,
+          supplier_name: preMatchedSupplier?.company_name || preMatchedSupplier?.name,
+          excluded_items: preMatchedSupplier?.excluded_items || [],
+          last_summary: existingMsgs[existingMsgs.length - 1]?.russian_translation || "",
+        }
+      : null;
+
     const origin = new URL(req.url).origin;
     const aiRes = await fetch(`${origin}/api/ai`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: "analyze_chat",
-        supplierHeader: supplierHeader || "",
-        chatText: `${summaryText ? `СВОДКА ALIBABA:\n${summaryText}\n\n` : ""}ПЕРЕПИСКА:\n${chatText}`,
+        supplierHeader: (supplierHeader || "").slice(0, 150),
+        chatText: `${summaryText ? `СВОДКА ALIBABA:\n${summaryText.slice(0, 1200)}\n\n` : ""}${textForAi}`,
         userHint: "",
         casesContext,
         suppliersContext,
-        existingThreadContext: null,
+        existingThreadContext,
       }),
     });
 
@@ -107,7 +167,7 @@ export async function POST(req: Request) {
       `Поставщик ${new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}`
     ).trim();
 
-    let supplierId = parsed.matched_supplier_id || null;
+    let supplierId = parsed.matched_supplier_id || preMatchedSupplier?.id || null;
     if (!supplierId) {
       const byExactName = suppliers.find(
         (s) =>
@@ -197,7 +257,7 @@ export async function POST(req: Request) {
       await supabase.from("thread_messages").insert({
         thread_id: threadId,
         sender: "supplier",
-        original_text: chatText.slice(0, 12000),
+        original_text: textForAi,
         russian_translation: parsed.incoming_summary_ru || "",
         suggested_reply: parsed.suggested_reply || "",
         suggested_reply_ru: parsed.suggested_reply_ru || "",
