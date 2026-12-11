@@ -19,6 +19,7 @@ function cleanAlibabaNoise(raw: string): string {
     const t = line.trim();
     if (!t) continue;
 
+    // Отсекаем строки бокового списка чатов (дата + компания/имя)
     if (
       /\b202\d-\d{1,2}-\d{1,2}\b/.test(t) &&
       /(co\.?|ltd\.?|limited|technology|electronic|trade|industrial|components|equipment)/i.test(t)
@@ -26,6 +27,7 @@ function cleanAlibabaNoise(raw: string): string {
       continue;
     }
 
+    // Отсекаем служебные элементы интерфейса Alibaba и кнопки
     if (
       /^(view history with|keep chats and transactions|learn more|view notes|complete inquiry|create order|press "enter" to send|send|my alibaba|deliver to:|start selling|feedback now|need translation\?|ai mode|⚡ в supplyflow)$/i.test(
         t
@@ -34,6 +36,7 @@ function cleanAlibabaNoise(raw: string): string {
       continue;
     }
 
+    // Отсекаем одиночные буквы-аватарки из списка контактов
     if (/^[a-zа-яё0-9]{1,2}$/i.test(t)) {
       continue;
     }
@@ -127,6 +130,13 @@ export async function POST(req: Request) {
     const productFlags = flagsRes.data || [];
 
     const cleanedChat = cleanAlibabaNoise(chatText || "");
+    if (!cleanedChat.trim()) {
+      return NextResponse.json(
+        { ok: false, error: "Пустой текст переписки после очистки" },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
     const headerNorm = normalizeName(supplierHeader || "");
 
     const matchedSupplier =
@@ -148,6 +158,27 @@ export async function POST(req: Request) {
         }
         return false;
       }) || null;
+
+    // Защита от ситуации, когда в запрос прилетел точный хвост чужого чата
+    const sampleSignature = cleanedChat.slice(-240).trim();
+    const usedByOtherThread =
+      sampleSignature.length >= 40 &&
+      allMessages.some((m) => {
+        if (!m.original_text || !m.original_text.includes(sampleSignature)) return false;
+        const ownerThread = threads.find((t) => t.id === m.thread_id);
+        return ownerThread && matchedSupplier && ownerThread.supplier_id !== matchedSupplier.id;
+      });
+
+    if (usedByOtherThread) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Обнаружен повтор фрагмента другого диалога — переключитесь на нужный чат в Alibaba и нажмите отправку ещё раз.",
+        },
+        { status: 409, headers: corsHeaders }
+      );
+    }
 
     const existingThread = matchedSupplier
       ? threads.find((t) => t.supplier_id === matchedSupplier.id) || null
@@ -187,7 +218,6 @@ export async function POST(req: Request) {
       ? productFlags.filter((f) => f.supplier_id === matchedSupplier.id)
       : [];
 
-    // Контекст прошлого треда передаём ТОЛЬКО если поставщик уже найден в базе
     const existingThreadContext = matchedSupplier
       ? {
           supplier_id: matchedSupplier.id,
@@ -216,7 +246,7 @@ export async function POST(req: Request) {
           summaryText ? `СВОДКА:\n${cleanAlibabaNoise(summaryText).slice(0, 900)}\n\n` : ""
         }${textForAi}`,
         userHint:
-          "Определи ТОЛЬКО основного поставщика активного диалога. Если это новый поставщик — не привязывай его к чужому треду и не смешивай с другими контактами.",
+          "Определи ТОЛЬКО основного поставщика активного диалога и его товары. Не бери товары из других диалогов.",
         casesContext,
         suppliersContext,
         existingThreadContext,
